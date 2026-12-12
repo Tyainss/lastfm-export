@@ -17,7 +17,11 @@ from lastfm_export.cli._common import (
 from lastfm_export.cli.dates import resolve_time_window
 from lastfm_export.cli.progress import ProgressReporter
 from lastfm_export.clients.lastfm import LastFMClient
-from lastfm_export.errors import ConfigError, LastFMRecentTracksAccessError
+from lastfm_export.errors import (
+    ConfigError,
+    LastFMRecentTracksAccessError,
+    LastFMProRequiredError,
+)
 from lastfm_export.integrity import WindowReport
 from lastfm_export.io.readers import (
     read_csv_records,
@@ -190,7 +194,7 @@ def export_cmd(
                 dated_from = lastfm.find_oldest_scrobble_unix(
                     from_unix=minimum, to_unix=snapshot_to
                 )
-        except LastFMRecentTracksAccessError as e:
+        except (LastFMRecentTracksAccessError, LastFMProRequiredError) as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
         snapshot_from = (
@@ -203,7 +207,7 @@ def export_cmd(
     elif snapshot_from is None:
         try:
             snapshot_from = lastfm.get_user_history_start_unix()
-        except LastFMRecentTracksAccessError as e:
+        except (LastFMRecentTracksAccessError, LastFMProRequiredError) as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
     if dated_only:
@@ -318,7 +322,7 @@ def export_cmd(
                     on_page=on_fast_page,
                 )
             )
-    except LastFMRecentTracksAccessError as e:
+    except (LastFMRecentTracksAccessError, LastFMProRequiredError) as e:
         progress_reporter.close()
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e

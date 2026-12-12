@@ -9,6 +9,7 @@ from lastfm_export.clients.http import HttpClient, JsonResponse, validate_base_u
 from lastfm_export.errors import (
     ConfigError,
     HttpRequestError,
+    LastFMProRequiredError,
     LastFMRecentTracksAccessError,
 )
 from lastfm_export.integrity import WindowReport, WindowResult
@@ -914,6 +915,17 @@ def _lastfm_api_error(response: JsonResponse) -> HttpRequestError | None:
         code = int(payload["error"])
     except (TypeError, ValueError):
         code = None
+    message = str(payload.get("message", "")).strip().casefold()
+    if code == 33 and (
+        message == "pro required" or message.startswith("pro required - ")
+    ):
+        return LastFMProRequiredError(
+            "GET",
+            "",
+            message="This Last.fm method requires an active Pro subscription on the account that owns the API key.",
+            provider_code=code,
+            fatal=True,
+        )
     return HttpRequestError(
         "GET",
         "",
