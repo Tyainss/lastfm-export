@@ -126,6 +126,8 @@ def export_cmd(
         raise ConfigError("--resume must be 'auto' or 'off'.")
     if resume.lower() == "off":
         ensure_overwrite_allowed(out=out, fmt=fmt, overwrite=overwrite)
+    if mode == "verified" and not 1 <= page_size <= 200:
+        raise ConfigError("--page-size must be between 1 and 200 for verified exports.")
     if mode == "verified" and page_limit is not None:
         raise ConfigError("--page-limit is not supported by verified exports.")
     if mode == "fast":
