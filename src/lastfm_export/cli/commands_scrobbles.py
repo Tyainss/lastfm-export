@@ -301,15 +301,20 @@ def export_cmd(
         else "ok"
     )
     strict_failure = has_violations and policy == "strict"
+    report_path = Path(f"{out}.integrity.json")
+    previous = _previous_violations(report_path) if report_path.exists() else []
+    if not merge_existing and not strict_failure:
+        previous = []
     should_write_report = (
         strict_failure
         or report_mode == "always"
         or (report_mode == "auto" and has_violations)
     )
-    report_path = Path(f"{out}.integrity.json")
     if should_write_report:
         report = {
-            "status": status,
+            "status": "warnings" if previous and status == "ok" else status,
+            "current_run_status": status if reports or mode == "fast" else "no_checks",
+            "previous_violations": previous,
             "acquisition_mode": mode,
             "from_unix": early_from if early_from is not None else snapshot_from,
             "to_unix": snapshot_to,
@@ -322,8 +327,8 @@ def export_cmd(
             report["reason"] = (
                 "Sequential Last.fm page-number pagination is known to repeat or skip records."
             )
-        _write_integrity_report(report_path, report)
     if strict_failure:
+        _write_integrity_report(report_path, report)
         progress_reporter.close()
         failed = next(report for report in reports if not report.ok)
         typer.echo(
@@ -341,13 +346,16 @@ def export_cmd(
         new_records + existing if watermark is not None else existing + new_records
     )
 
-    try:
-        progress_reporter.update(f"Writing scrobbles to {out}", force=True)
-        _write_records_transactionally(out=out, fmt=fmt, records=records)
-    except LastFMRecentTracksAccessError as e:
-        progress_reporter.close()
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
+    progress_reporter.update(f"Writing scrobbles to {out}", force=True)
+    _write_records_transactionally(out=out, fmt=fmt, records=records)
+    if should_write_report:
+        _write_integrity_report(report_path, report)
+    elif not merge_existing:
+        report_path.unlink(missing_ok=True)
+    if previous:
+        typer.echo(
+            f"Warning: earlier integrity violations remain in {report_path}", err=True
+        )
 
     count = len(scrobbles)
     unit = "scrobble" if count == 1 else "scrobbles"
@@ -398,6 +406,37 @@ def _write_records_transactionally(*, out: Path, fmt: str, records: list[dict]) 
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _previous_violations(path: Path) -> list[dict]:
+    """Carry forward warnings about published rows, excluding rejected attempts."""
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        status = report["status"]
+        windows = report["windows"]
+        previous = report.get("previous_violations", [])
+        if (
+            status not in {"ok", "warnings", "failed", "unverified"}
+            or not isinstance(windows, list)
+            or not isinstance(previous, list)
+        ):
+            raise ValueError
+        for window in previous + windows:
+            if not isinstance(window, dict) or not isinstance(
+                window.get("violations"), list
+            ):
+                raise ValueError
+        if status == "warnings":
+            for window in windows:
+                if window["violations"] and window not in previous:
+                    previous.append(window)
+            if not previous:
+                raise ValueError
+        return previous
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ConfigError(
+            f"Cannot read integrity report {path}. Check or move it before retrying."
+        ) from exc
 
 
 def _write_integrity_report(path: Path, report: dict) -> None:

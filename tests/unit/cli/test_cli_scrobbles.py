@@ -769,3 +769,73 @@ def test_cli_transactional_writer_supports_json_and_csv(
     assert result.exit_code == 0
     assert out.exists()
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_resume_carries_published_warnings_across_failed_and_clean_runs(
+    monkeypatch, tmp_path
+):
+    out = tmp_path / "history.ndjson"
+    sidecar = Path(f"{out}.integrity.json")
+    out.write_text('{"timestamp_unix":1}\n')
+    warning = _report("previous problem").to_record()
+    sidecar.write_text(json.dumps({"status": "warnings", "windows": [warning]}))
+    args = ("--resume", "auto", "--integrity-report", "always", "--from-unix", "2")
+    for reports, current in [
+        ([_report("failed attempt")], "failed"),
+        ([], "ok"),
+        ([_report()], "ok"),
+    ]:
+        result = _invoke(monkeypatch, out, [], reports, *args)
+        assert result.exit_code == (1 if current == "failed" else 0)
+        data = json.loads(sidecar.read_text())
+        assert data["current_run_status"] == (current if reports else "no_checks")
+        assert data["status"] == ("failed" if current == "failed" else "warnings")
+        assert data["previous_violations"] == [warning]
+    result = _invoke(monkeypatch, out, _records(), [_report()], "--overwrite")
+    assert result.exit_code == 0
+    assert not sidecar.exists()
+
+
+def test_invalid_report_preserves_output_and_evidence(monkeypatch, tmp_path):
+    out = tmp_path / "history.ndjson"
+    out.write_text('{"timestamp_unix":1}\n')
+    before = out.read_bytes()
+    sidecar = Path(f"{out}.integrity.json")
+    sidecar.write_text("{")
+    result = _invoke(
+        monkeypatch,
+        out,
+        [],
+        [],
+        "--resume",
+        "auto",
+        "--from-unix",
+        "2",
+        "--integrity-report",
+        "always",
+    )
+    assert result.exit_code != 0
+    assert "Cannot read integrity report" in str(result.exception)
+    assert sidecar.read_text() == "{"
+    assert out.read_bytes() == before
+
+
+def test_output_failure_preserves_previous_report(monkeypatch, tmp_path):
+    out = tmp_path / "history.ndjson"
+    sidecar = Path(f"{out}.integrity.json")
+    sidecar.write_text(
+        json.dumps({"status": "failed", "windows": [_report("old").to_record()]})
+    )
+    before = sidecar.read_bytes()
+
+    def fail(**kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "lastfm_export.cli.commands_scrobbles._write_records_transactionally", fail
+    )
+    result = _invoke(
+        monkeypatch, out, _records(), [_report()], "--integrity-report", "always"
+    )
+    assert isinstance(result.exception, OSError)
+    assert sidecar.read_bytes() == before
