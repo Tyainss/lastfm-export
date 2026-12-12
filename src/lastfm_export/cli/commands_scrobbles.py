@@ -27,6 +27,7 @@ from lastfm_export.io.readers import (
 from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
 from lastfm_export.pipelines.lastfm_export import (
     VerifiedProgress,
+    _boundary_additions,
     _fetch_verified_range,
     collect_verified_scrobbles,
     export_scrobbles,
@@ -210,6 +211,12 @@ def export_cmd(
     if snapshot_from > snapshot_to:
         raise ConfigError("Invalid time window: from is greater than to.")
 
+    check_boundary = (
+        mode == "verified"
+        and watermark is not None
+        and watermark <= snapshot_to
+        and (window.from_unix is None or window.from_unix <= watermark)
+    )
     action = "Resuming" if watermark is not None else "Starting"
     date_range = _utc_range(snapshot_from, snapshot_to)
     if search_dated and dated_from is None:
@@ -248,11 +255,17 @@ def export_cmd(
 
     try:
         scrobbles, reports = [], []
+        boundary_failed = False
         if mode == "verified":
-            if not search_dated or dated_from is not None:
+            start = (
+                max(snapshot_from, watermark + 1)
+                if watermark is not None
+                else snapshot_from
+            )
+            if start <= snapshot_to and (not search_dated or dated_from is not None):
                 scrobbles, reports = collect_verified_scrobbles(
                     lastfm=lastfm,
-                    from_unix=snapshot_from,
+                    from_unix=start,
                     to_unix=snapshot_to,
                     page_size=page_size,
                     watermark=watermark,
@@ -274,6 +287,25 @@ def export_cmd(
                 reports.append(early.report)
                 if early.report.ok or policy == "warn":
                     scrobbles.extend(early.scrobbles)
+            if check_boundary and (policy == "warn" or all(r.ok for r in reports)):
+                boundary = _fetch_verified_range(
+                    lastfm=lastfm,
+                    from_unix=watermark,
+                    to_unix=watermark,
+                    page_size=page_size,
+                    on_retry=on_window_retry,
+                )
+                reports.append(boundary.report)
+                if boundary.report.ok:
+                    if existing is None:
+                        existing = _read_existing_records(out, fmt)
+                    try:
+                        scrobbles.extend(_boundary_additions(existing, boundary))
+                    except (KeyError, TypeError, ValueError):
+                        boundary.report.violations.append(
+                            "Cannot identify saved listens at the resume timestamp"
+                        )
+                boundary_failed = not boundary.report.ok
         elif not search_dated or dated_from is not None:
             scrobbles = list(
                 export_scrobbles(
@@ -295,12 +327,12 @@ def export_cmd(
         "unverified"
         if mode == "fast"
         else "failed"
-        if has_violations and policy == "strict"
+        if boundary_failed or (has_violations and policy == "strict")
         else "warnings"
         if has_violations
         else "ok"
     )
-    strict_failure = has_violations and policy == "strict"
+    strict_failure = status == "failed"
     report_path = Path(f"{out}.integrity.json")
     previous = _previous_violations(report_path) if report_path.exists() else []
     if not merge_existing and not strict_failure:
@@ -316,7 +348,7 @@ def export_cmd(
             "current_run_status": status if reports or mode == "fast" else "no_checks",
             "previous_violations": previous,
             "acquisition_mode": mode,
-            "from_unix": early_from if early_from is not None else snapshot_from,
+            "from_unix": min((r.from_unix for r in reports), default=snapshot_from),
             "to_unix": snapshot_to,
             "watermark": watermark,
             "windows": [report.to_record() for report in reports],
@@ -330,6 +362,11 @@ def export_cmd(
     if strict_failure:
         _write_integrity_report(report_path, report)
         progress_reporter.close()
+        if boundary_failed:
+            typer.echo(
+                "Cannot safely reconcile the resume timestamp. Retry or export to a new file.",
+                err=True,
+            )
         failed = next(report for report in reports if not report.ok)
         typer.echo(
             f"Could not verify listens for {_utc_range(failed.from_unix, failed.to_unix)}. "
