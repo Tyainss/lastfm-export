@@ -166,3 +166,57 @@ class ArtistMetadataResult:
 
     def to_record(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class LovedTrack:
+    artist_name: str
+    track_name: str
+    loved_at_unix: int | None
+    mbid: str | None = None
+    artist_mbid: str | None = None
+    track_url: str | None = None
+    artist_url: str | None = None
+    raw: dict[str, Any] | None = None
+
+    def to_record(self, *, include_raw: bool = False) -> dict[str, Any]:
+        record = {
+            "artist_name": self.artist_name,
+            "track_name": self.track_name,
+            "loved_at_unix": self.loved_at_unix,
+            "mbid": self.mbid,
+            "artist_mbid": self.artist_mbid,
+            "track_url": self.track_url,
+            "artist_url": self.artist_url,
+        }
+        if include_raw:
+            record["raw"] = self.raw
+        return record
+
+
+@dataclass(frozen=True, slots=True)
+class UserProfile:
+    username: str
+    registered_at_unix: int | None
+    playcount: int
+    artist_count: int | None = None
+    album_count: int | None = None
+    track_count: int | None = None
+    country: str | None = None
+    url: str | None = None
+    raw: dict[str, Any] | None = None
+
+    def to_record(self, *, include_raw: bool = False) -> dict[str, Any]:
+        record = {
+            "username": self.username,
+            "registered_at_unix": self.registered_at_unix,
+            "playcount": self.playcount,
+            "artist_count": self.artist_count,
+            "album_count": self.album_count,
+            "track_count": self.track_count,
+            "country": self.country,
+            "url": self.url,
+        }
+        if include_raw:
+            record["raw"] = self.raw
+        return record
