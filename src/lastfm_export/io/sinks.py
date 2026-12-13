@@ -59,7 +59,7 @@ def csv_sink(
         it = iter(records)
         first = next(it, None)
 
-        if first is None:
+        if first is None and not fieldnames:
             # Create an empty file with no header
             path.open(mode, encoding="utf-8", newline="").close()
             return
@@ -69,7 +69,8 @@ def csv_sink(
         with path.open(mode, encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
             writer.writeheader()
-            writer.writerow(_coerce_csv_row(first, cols))
+            if first is not None:
+                writer.writerow(_coerce_csv_row(first, cols))
 
             for rec in it:
                 writer.writerow(_coerce_csv_row(rec, cols))
