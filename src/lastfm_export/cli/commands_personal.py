@@ -1,6 +1,6 @@
 from dataclasses import fields
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -9,12 +9,22 @@ from lastfm_export.cli._common import (
     get_env_or_value,
     infer_format,
 )
-from lastfm_export.clients.lastfm import LastFMClient
+from lastfm_export.clients.lastfm import LastFMClient, TOP_PERIODS
 from lastfm_export.errors import ConfigError, HttpRequestError
-from lastfm_export.models import LovedTrack
+from lastfm_export.models import LovedTrack, UserTopArtist, UserTopTrack, UserTopAlbum
 
 loved_tracks_app = typer.Typer(no_args_is_help=True)
 profile_app = typer.Typer(no_args_is_help=True)
+
+Ranking = Literal["top_artists", "top_tracks", "top_albums"]
+Period = Annotated[
+    str,
+    typer.Option(help="Last.fm ranking period. Choose from " + ", ".join(TOP_PERIODS)),
+]
+RankingPageSize = Annotated[int, typer.Option(min=1, help="Results per request.")]
+RankingLimit = Annotated[
+    int | None, typer.Option(min=1, help="Maximum results to export. Defaults to all.")
+]
 
 Output = Annotated[Path, typer.Option("--out", help="Output file path.")]
 Format = Annotated[
@@ -60,7 +70,7 @@ def export_loved_tracks(
         api_key,
         username,
         user_agent,
-        loved_tracks=True,
+        kind="loved_tracks",
         page_size=page_size,
         limit=limit,
     )
@@ -85,8 +95,49 @@ def export_profile(
         api_key,
         username,
         user_agent,
-        loved_tracks=False,
+        kind="profile",
     )
+
+
+def _ranking_app(kind: Ranking) -> typer.Typer:
+    app = typer.Typer(no_args_is_help=True)
+
+    @app.command(
+        "export",
+        help=f"Save Last.fm's {kind.replace('_', ' ')}. Rankings can change between requests.",
+    )
+    def export_ranking(
+        out: Output,
+        format: Format = None,
+        overwrite: Overwrite = False,
+        include_raw: Raw = False,
+        api_key: ApiKey = None,
+        username: Username = None,
+        user_agent: str = "lastfm-export",
+        period: Period = "overall",
+        page_size: RankingPageSize = 500,
+        limit: RankingLimit = None,
+    ) -> None:
+        _export(
+            out,
+            format,
+            overwrite,
+            include_raw,
+            api_key,
+            username,
+            user_agent,
+            kind=kind,
+            period=period,
+            page_size=page_size,
+            limit=limit,
+        )
+
+    return app
+
+
+top_artists_app = _ranking_app("top_artists")
+top_tracks_app = _ranking_app("top_tracks")
+top_albums_app = _ranking_app("top_albums")
 
 
 def _export(
@@ -98,7 +149,8 @@ def _export(
     username: str | None,
     user_agent: str,
     *,
-    loved_tracks: bool,
+    kind: Literal["profile", "loved_tracks"] | Ranking,
+    period: str = "overall",
     page_size: int = 50,
     limit: int | None = None,
 ) -> None:
@@ -114,19 +166,32 @@ def _export(
             user_agent=user_agent,
         )
         empty_columns = None
-        if loved_tracks:
+        if kind == "profile":
+            records = [client.get_user_profile().to_record(include_raw=include_raw)]
+        else:
+            context = {}
+            if kind == "loved_tracks":
+                model = LovedTrack
+                rows = client.iter_user_loved_tracks(page_size=page_size, limit=limit)
+            else:
+                if period not in TOP_PERIODS:
+                    raise ConfigError(
+                        f"Invalid --period. Choose from {', '.join(TOP_PERIODS)}"
+                    )
+                context = {"period": period}
+                model, collect = {
+                    "top_artists": (UserTopArtist, client.iter_user_top_artists),
+                    "top_tracks": (UserTopTrack, client.iter_user_top_tracks),
+                    "top_albums": (UserTopAlbum, client.iter_user_top_albums),
+                }[kind]
+                rows = collect(period=period, page_size=page_size, limit=limit)
             records = [
-                track.to_record(include_raw=include_raw)
-                for track in client.iter_user_loved_tracks(
-                    page_size=page_size, limit=limit
-                )
+                {**context, **row.to_record(include_raw=include_raw)} for row in rows
             ]
             if not records and fmt == "csv":
-                empty_columns = [
-                    f.name for f in fields(LovedTrack) if include_raw or f.name != "raw"
+                empty_columns = list(context) + [
+                    f.name for f in fields(model) if include_raw or f.name != "raw"
                 ]
-        else:
-            records = [client.get_user_profile().to_record(include_raw=include_raw)]
         _write_records_transactionally(
             out=out, fmt=fmt, records=records, empty_columns=empty_columns
         )
