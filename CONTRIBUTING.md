@@ -192,7 +192,7 @@ Prefer test names that describe the behavior being protected.
 
 Update:
 
-* `README.md` when installation, authentication, usage, or output behavior changes
+* `README.md` when changes affect setup, common workflows or information users need to get started
 * `CONTRIBUTING.md` when the development workflow changes
 * `CHANGELOG.md` for user-visible changes
 

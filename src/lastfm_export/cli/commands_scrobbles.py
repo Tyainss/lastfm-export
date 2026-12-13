@@ -9,6 +9,7 @@ from uuid import uuid4
 import typer
 
 from lastfm_export.cli._common import (
+    _write_records_transactionally,
     ensure_overwrite_allowed,
     get_env_or_value,
     infer_format,
@@ -28,7 +29,6 @@ from lastfm_export.io.readers import (
     read_json_records,
     read_ndjson_records,
 )
-from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
 from lastfm_export.pipelines.lastfm_export import (
     VerifiedProgress,
     _boundary_additions,
@@ -429,24 +429,6 @@ def _read_existing_records(path: Path, fmt: str) -> list[dict]:
     if fmt == "csv":
         return list(read_csv_records(path))
     raise ConfigError(f"Unsupported format: {fmt}")
-
-
-def _write_records_transactionally(*, out: Path, fmt: str, records: list[dict]) -> None:
-    temporary = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
-    try:
-        if fmt == "ndjson":
-            ndjson_sink(temporary, overwrite=True)(records)
-        elif fmt == "json":
-            json_sink(temporary, overwrite=True)(records)
-        elif fmt == "csv":
-            columns = list(dict.fromkeys(key for record in records for key in record))
-            csv_sink(temporary, overwrite=True, fieldnames=columns)(records)
-        else:
-            raise ConfigError(f"Unsupported format: {fmt}")
-        os.replace(temporary, out)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
 
 
 def _previous_violations(path: Path) -> list[dict]:

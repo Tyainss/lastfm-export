@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Export loved tracks and user profiles from Python or the CLI, including CSV, JSON and NDJSON snapshots with optional raw records.
+
 ### Fixed
 
 - Detect inconsistent pagination and replayed pages in verified scrobble exports.

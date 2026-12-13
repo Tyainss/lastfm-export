@@ -17,6 +17,8 @@ from lastfm_export.models import (
     ArtistInput,
     ArtistMetadataResponse,
     LastFMUser,
+    LovedTrack,
+    UserProfile,
     Scrobble,
     UserTopArtist,
 )
@@ -252,6 +254,46 @@ class LastFMClient:
             parse=_parse_user_artist,
             extra_params={"period": period},
         )
+
+    def iter_user_loved_tracks(
+        self, *, page_size: int = 50, limit: int | None = None
+    ) -> Iterator[LovedTrack]:
+        """Yield current loved tracks in API order, up to limit records."""
+        yield from self._iter_user_records(
+            method="user.getLovedTracks",
+            container="lovedtracks",
+            field="track",
+            page_size=page_size,
+            limit=limit,
+            parse=_parse_loved_track,
+            extra_params={},
+        )
+
+    def get_user_profile(self) -> UserProfile:
+        """Return the account and library statistics reported by Last.fm."""
+        user = self.get_user_info()["user"]
+        try:
+            name = _user_name(user)
+            if name.casefold() != self._require_username().casefold():
+                raise ValueError("Response belongs to another user")
+            registered = user.get("registered")
+            if isinstance(registered, dict):
+                registered = registered.get("unixtime")
+            return UserProfile(
+                username=name,
+                registered_at_unix=_optional_count(registered),
+                playcount=_user_count(user["playcount"]),
+                artist_count=_optional_count(user.get("artist_count")),
+                album_count=_optional_count(user.get("album_count")),
+                track_count=_optional_count(user.get("track_count")),
+                country=_optional_text(user.get("country")),
+                url=_optional_text(user.get("url")),
+                raw=user,
+            )
+        except (KeyError, ValueError) as exc:
+            raise HttpRequestError(
+                "GET", self.base_url, message=f"Invalid user.getInfo response: {exc}"
+            ) from None
 
     def _iter_user_records(
         self,
@@ -852,6 +894,34 @@ def _user_name(item: dict[str, Any]) -> str:
     ):
         raise ValueError("Missing or invalid name")
     return item["name"]
+
+
+def _optional_count(value: Any) -> int | None:
+    return None if value is None else _user_count(value)
+
+
+def _optional_text(value: Any) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise ValueError("Expected text")
+    return value or None
+
+
+def _parse_loved_track(item: dict[str, Any]) -> LovedTrack:
+    name = _user_name(item)
+    artist = item["artist"]
+    date = item.get("date")
+    if date is not None and not isinstance(date, dict):
+        raise ValueError("Invalid love date")
+    return LovedTrack(
+        artist_name=_user_name(artist),
+        track_name=name,
+        loved_at_unix=_optional_count(date.get("uts") if date else None),
+        mbid=_optional_text(item.get("mbid")),
+        artist_mbid=_optional_text(artist.get("mbid")),
+        track_url=_optional_text(item.get("url")),
+        artist_url=_optional_text(artist.get("url")),
+        raw=item,
+    )
 
 
 def _parse_user(item: dict[str, Any]) -> LastFMUser:

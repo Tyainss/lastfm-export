@@ -1,8 +1,10 @@
 import os
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from lastfm_export.errors import ConfigError
+from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
 from lastfm_export.io.state import (
     read_watermark_from_csv,
     read_watermark_from_json,
@@ -61,3 +63,25 @@ def ensure_overwrite_allowed(*, out: Path, fmt: str, overwrite: bool) -> None:
         f"Output file already exists and format '{fmt}' is not append-friendly. "
         "Use --overwrite to replace it, or choose --format ndjson."
     )
+
+
+def _write_records_transactionally(
+    *, out: Path, fmt: str, records: list[dict], empty_columns: list[str] | None = None
+) -> None:
+    temporary = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
+    try:
+        if fmt == "ndjson":
+            ndjson_sink(temporary, overwrite=True)(records)
+        elif fmt == "json":
+            json_sink(temporary, overwrite=True)(records)
+        elif fmt == "csv":
+            columns = list(dict.fromkeys(key for record in records for key in record))
+            csv_sink(temporary, overwrite=True, fieldnames=columns or empty_columns)(
+                records
+            )
+        else:
+            raise ConfigError(f"Unsupported format: {fmt}")
+        os.replace(temporary, out)
+    finally:
+        if temporary.exists():
+            temporary.unlink()

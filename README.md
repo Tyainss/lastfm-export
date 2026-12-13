@@ -2,7 +2,7 @@
 
 Export your **Last.fm** listening history and collect music information for your own analysis.
 
-- Save your scrobbles as CSV, JSON or NDJSON.
+- Save your scrobbles (and more) as CSV, JSON or NDJSON.
 - Collect artist information from Last.fm and MusicBrainz.
 - Add Spotify track information to an existing export.
 
@@ -75,6 +75,12 @@ lastfm-export scrobbles export --out july.csv --from 2026-07-01 --to 2026-07-31
 ```
 
 To include changes to older scrobbles, choose a new filename and export your history again.
+
+Want to see which songs you marked as loved?
+
+```bash
+lastfm-export loved-tracks export --out loved_tracks.csv
+```
 
 ## Collect artist information
 

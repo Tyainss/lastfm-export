@@ -6,7 +6,7 @@ from lastfm_export.clients.lastfm import LastFMClient
 from lastfm_export.errors import ConfigError, HttpRequestError
 
 URL = "https://ws.audioscrobbler.com/2.0/"
-OPERATIONS = ["friends", "top_artists"]
+OPERATIONS = ["friends", "top_artists", "loved_tracks"]
 
 
 def client(**kwargs):
@@ -26,13 +26,20 @@ def item(name, operation):
     result = {"name": name}
     if operation == "top_artists":
         result.update(playcount="12", mbid="", **{"@attr": {"rank": "1"}})
+    if operation == "loved_tracks":
+        result.update(artist={"name": "!!!"}, date={"uts": "42"})
     return result
 
 
+FIELDS = {
+    "friends": ("friends", "user"),
+    "top_artists": ("topartists", "artist"),
+    "loved_tracks": ("lovedtracks", "track"),
+}
+
+
 def payload(operation, items, *, page=1, pages=1, total=None):
-    container, field = (
-        ("friends", "user") if operation == "friends" else ("topartists", "artist")
-    )
+    container, field = FIELDS[operation]
     return {
         container: {
             field: items,
@@ -57,7 +64,11 @@ def test_pagination_preserves_names_order_and_raw(operation):
     result = list(records(operation, page_size=2))
 
     assert [record.raw for record in result] == [*first, last]
-    name_field = "username" if operation == "friends" else "artist_name"
+    name_field = {
+        "friends": "username",
+        "top_artists": "artist_name",
+        "loved_tracks": "track_name",
+    }[operation]
     assert [getattr(record, name_field) for record in result] == [
         "Björk",
         "A",
@@ -69,10 +80,17 @@ def test_pagination_preserves_names_order_and_raw(operation):
         assert params["limit"] == "2"
         assert params["user"] == "Listener"
         assert params["method"] == (
-            "user.getFriends" if operation == "friends" else "user.getTopArtists"
+            "user.getFriends"
+            if operation == "friends"
+            else "user.getLovedTracks"
+            if operation == "loved_tracks"
+            else "user.getTopArtists"
         )
         if operation == "friends":
             assert params["recenttracks"] == "0"
+        elif operation == "loved_tracks":
+            assert result[0].loved_at_unix == 42
+            assert result[0].artist_name == "!!!"
         else:
             assert params["period"] == "overall"
             assert result[0].playcount == 12
@@ -195,7 +213,7 @@ def test_incomplete_or_unstable_pagination_fails(operation, failure):
     )
     second = payload(operation, [item("B", operation)], page=2, pages=2, total=2)
     block = next(iter(second.values()))
-    field = "user" if operation == "friends" else "artist"
+    field = FIELDS[operation][1]
     if failure == "changed":
         block["@attr"]["total"] = "3"
     elif failure == "empty":
@@ -224,7 +242,7 @@ def test_incomplete_or_unstable_pagination_fails(operation, failure):
 def test_malformed_response_is_not_an_empty_result(operation, failure):
     data = payload(operation, [])
     block = next(iter(data.values()))
-    field = "user" if operation == "friends" else "artist"
+    field = FIELDS[operation][1]
     if failure == "container":
         data = {}
     elif failure == "metadata":
@@ -388,3 +406,58 @@ def test_server_error_is_not_treated_as_empty_friends():
     with pytest.raises(HttpRequestError):
         list(records("friends"))
     assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_profile_record():
+    user = {
+        "name": "listener",
+        "registered": {"unixtime": "123"},
+        "playcount": "0",
+        "artist_count": "0",
+        "album_count": "2",
+        "track_count": "3",
+        "country": "",
+        "url": "link",
+        "extra": True,
+    }
+    responses.get(URL, json={"user": user})
+    profile = client().get_user_profile()
+    assert profile.to_record() == dict(
+        username="listener",
+        registered_at_unix=123,
+        playcount=0,
+        artist_count=0,
+        album_count=2,
+        track_count=3,
+        country=None,
+        url="link",
+    )
+    assert profile.to_record(include_raw=True)["raw"] == user
+    assert len(responses.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"name": "other"},
+        {"playcount": True},
+        {"track_count": -1},
+        {"registered": {"unixtime": "bad"}},
+    ],
+)
+@responses.activate
+def test_invalid_profile(bad):
+    responses.get(URL, json={"user": {"name": "Listener", "playcount": "2", **bad}})
+    with pytest.raises(HttpRequestError):
+        client().get_user_profile()
+
+
+@pytest.mark.parametrize("bad", [{"artist": {}}, {"date": {"uts": "bad"}}, {"mbid": 3}])
+@responses.activate
+def test_invalid_love(bad):
+    responses.get(
+        URL, json=payload("loved_tracks", [{**item("x", "loved_tracks"), **bad}])
+    )
+    with pytest.raises(HttpRequestError):
+        list(records("loved_tracks"))
