@@ -53,6 +53,10 @@ class HttpRequestError(LastFMExportError):
         return " | ".join(parts)
 
 
+class LastFMProRequiredError(HttpRequestError):
+    """Last.fm explicitly requires Pro on the API key owner's account."""
+
+
 class RateLimitError(HttpRequestError):
     """Raised when the remote API rate-limits and we cannot recover."""
 

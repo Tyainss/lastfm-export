@@ -17,7 +17,11 @@ from lastfm_export.cli._common import (
 from lastfm_export.cli.dates import resolve_time_window
 from lastfm_export.cli.progress import ProgressReporter
 from lastfm_export.clients.lastfm import LastFMClient
-from lastfm_export.errors import ConfigError, LastFMRecentTracksAccessError
+from lastfm_export.errors import (
+    ConfigError,
+    LastFMRecentTracksAccessError,
+    LastFMProRequiredError,
+)
 from lastfm_export.integrity import WindowReport
 from lastfm_export.io.readers import (
     read_csv_records,
@@ -27,6 +31,7 @@ from lastfm_export.io.readers import (
 from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
 from lastfm_export.pipelines.lastfm_export import (
     VerifiedProgress,
+    _boundary_additions,
     _fetch_verified_range,
     collect_verified_scrobbles,
     export_scrobbles,
@@ -126,6 +131,8 @@ def export_cmd(
         raise ConfigError("--resume must be 'auto' or 'off'.")
     if resume.lower() == "off":
         ensure_overwrite_allowed(out=out, fmt=fmt, overwrite=overwrite)
+    if mode == "verified" and not 1 <= page_size <= 200:
+        raise ConfigError("--page-size must be between 1 and 200 for verified exports.")
     if mode == "verified" and page_limit is not None:
         raise ConfigError("--page-limit is not supported by verified exports.")
     if mode == "fast":
@@ -187,7 +194,7 @@ def export_cmd(
                 dated_from = lastfm.find_oldest_scrobble_unix(
                     from_unix=minimum, to_unix=snapshot_to
                 )
-        except LastFMRecentTracksAccessError as e:
+        except (LastFMRecentTracksAccessError, LastFMProRequiredError) as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
         snapshot_from = (
@@ -200,7 +207,7 @@ def export_cmd(
     elif snapshot_from is None:
         try:
             snapshot_from = lastfm.get_user_history_start_unix()
-        except LastFMRecentTracksAccessError as e:
+        except (LastFMRecentTracksAccessError, LastFMProRequiredError) as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
     if dated_only:
@@ -208,6 +215,12 @@ def export_cmd(
     if snapshot_from > snapshot_to:
         raise ConfigError("Invalid time window: from is greater than to.")
 
+    check_boundary = (
+        mode == "verified"
+        and watermark is not None
+        and watermark <= snapshot_to
+        and (window.from_unix is None or window.from_unix <= watermark)
+    )
     action = "Resuming" if watermark is not None else "Starting"
     date_range = _utc_range(snapshot_from, snapshot_to)
     if search_dated and dated_from is None:
@@ -246,11 +259,17 @@ def export_cmd(
 
     try:
         scrobbles, reports = [], []
+        boundary_failed = False
         if mode == "verified":
-            if not search_dated or dated_from is not None:
+            start = (
+                max(snapshot_from, watermark + 1)
+                if watermark is not None
+                else snapshot_from
+            )
+            if start <= snapshot_to and (not search_dated or dated_from is not None):
                 scrobbles, reports = collect_verified_scrobbles(
                     lastfm=lastfm,
-                    from_unix=snapshot_from,
+                    from_unix=start,
                     to_unix=snapshot_to,
                     page_size=page_size,
                     watermark=watermark,
@@ -272,6 +291,25 @@ def export_cmd(
                 reports.append(early.report)
                 if early.report.ok or policy == "warn":
                     scrobbles.extend(early.scrobbles)
+            if check_boundary and (policy == "warn" or all(r.ok for r in reports)):
+                boundary = _fetch_verified_range(
+                    lastfm=lastfm,
+                    from_unix=watermark,
+                    to_unix=watermark,
+                    page_size=page_size,
+                    on_retry=on_window_retry,
+                )
+                reports.append(boundary.report)
+                if boundary.report.ok:
+                    if existing is None:
+                        existing = _read_existing_records(out, fmt)
+                    try:
+                        scrobbles.extend(_boundary_additions(existing, boundary))
+                    except (KeyError, TypeError, ValueError):
+                        boundary.report.violations.append(
+                            "Cannot identify saved listens at the resume timestamp"
+                        )
+                boundary_failed = not boundary.report.ok
         elif not search_dated or dated_from is not None:
             scrobbles = list(
                 export_scrobbles(
@@ -284,7 +322,7 @@ def export_cmd(
                     on_page=on_fast_page,
                 )
             )
-    except LastFMRecentTracksAccessError as e:
+    except (LastFMRecentTracksAccessError, LastFMProRequiredError) as e:
         progress_reporter.close()
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
@@ -293,23 +331,28 @@ def export_cmd(
         "unverified"
         if mode == "fast"
         else "failed"
-        if has_violations and policy == "strict"
+        if boundary_failed or (has_violations and policy == "strict")
         else "warnings"
         if has_violations
         else "ok"
     )
-    strict_failure = has_violations and policy == "strict"
+    strict_failure = status == "failed"
+    report_path = Path(f"{out}.integrity.json")
+    previous = _previous_violations(report_path) if report_path.exists() else []
+    if not merge_existing and not strict_failure:
+        previous = []
     should_write_report = (
         strict_failure
         or report_mode == "always"
         or (report_mode == "auto" and has_violations)
     )
-    report_path = Path(f"{out}.integrity.json")
     if should_write_report:
         report = {
-            "status": status,
+            "status": "warnings" if previous and status == "ok" else status,
+            "current_run_status": status if reports or mode == "fast" else "no_checks",
+            "previous_violations": previous,
             "acquisition_mode": mode,
-            "from_unix": early_from if early_from is not None else snapshot_from,
+            "from_unix": min((r.from_unix for r in reports), default=snapshot_from),
             "to_unix": snapshot_to,
             "watermark": watermark,
             "windows": [report.to_record() for report in reports],
@@ -320,9 +363,14 @@ def export_cmd(
             report["reason"] = (
                 "Sequential Last.fm page-number pagination is known to repeat or skip records."
             )
-        _write_integrity_report(report_path, report)
     if strict_failure:
+        _write_integrity_report(report_path, report)
         progress_reporter.close()
+        if boundary_failed:
+            typer.echo(
+                "Cannot safely reconcile the resume timestamp. Retry or export to a new file.",
+                err=True,
+            )
         failed = next(report for report in reports if not report.ok)
         typer.echo(
             f"Could not verify listens for {_utc_range(failed.from_unix, failed.to_unix)}. "
@@ -339,13 +387,16 @@ def export_cmd(
         new_records + existing if watermark is not None else existing + new_records
     )
 
-    try:
-        progress_reporter.update(f"Writing scrobbles to {out}", force=True)
-        _write_records_transactionally(out=out, fmt=fmt, records=records)
-    except LastFMRecentTracksAccessError as e:
-        progress_reporter.close()
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
+    progress_reporter.update(f"Writing scrobbles to {out}", force=True)
+    _write_records_transactionally(out=out, fmt=fmt, records=records)
+    if should_write_report:
+        _write_integrity_report(report_path, report)
+    elif not merge_existing:
+        report_path.unlink(missing_ok=True)
+    if previous:
+        typer.echo(
+            f"Warning: earlier integrity violations remain in {report_path}", err=True
+        )
 
     count = len(scrobbles)
     unit = "scrobble" if count == 1 else "scrobbles"
@@ -396,6 +447,37 @@ def _write_records_transactionally(*, out: Path, fmt: str, records: list[dict]) 
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _previous_violations(path: Path) -> list[dict]:
+    """Carry forward warnings about published rows, excluding rejected attempts."""
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        status = report["status"]
+        windows = report["windows"]
+        previous = report.get("previous_violations", [])
+        if (
+            status not in {"ok", "warnings", "failed", "unverified"}
+            or not isinstance(windows, list)
+            or not isinstance(previous, list)
+        ):
+            raise ValueError
+        for window in previous + windows:
+            if not isinstance(window, dict) or not isinstance(
+                window.get("violations"), list
+            ):
+                raise ValueError
+        if status == "warnings":
+            for window in windows:
+                if window["violations"] and window not in previous:
+                    previous.append(window)
+            if not previous:
+                raise ValueError
+        return previous
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ConfigError(
+            f"Cannot read integrity report {path}. Check or move it before retrying."
+        ) from exc
 
 
 def _write_integrity_report(path: Path, report: dict) -> None:

@@ -34,9 +34,9 @@ uv tool install lastfm-export
 
 ### 2. Configure
 
-[Get a Last.fm API key](https://www.last.fm/api/account/create) and run the commands below, replacing the example values with your own.
+You'll need a [Last.fm API key](https://www.last.fm/api/account/create). The account that owns the key needs an active [Last.fm Pro subscription](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188).
 
-From December 1, 2026, the API key owner needs an active Last.fm Pro subscription to export listening history ([API changes](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188)).
+Run the commands below with your API key and Last.fm username.
 
 **Windows (PowerShell):**
 
@@ -66,7 +66,7 @@ Run the same command again to add new scrobbles to your existing export. Repeat 
 
 ## Export options
 
-Exports check Last.fm's responses by default and stop if they detect inconsistent data.
+Use `.csv`, `.json` or `.ndjson` to choose the file format. Add `--include-raw` to keep the original data from Last.fm.
 
 To export a particular date range (both dates included, in UTC):
 
@@ -74,7 +74,7 @@ To export a particular date range (both dates included, in UTC):
 lastfm-export scrobbles export --out july.csv --from 2026-07-01 --to 2026-07-31
 ```
 
-Choose the output format through the filename (`.csv`, `.json` or `.ndjson`). Add `--include-raw` to keep the original API data alongside the exported fields.
+To include changes to older scrobbles, choose a new filename and export your history again.
 
 ## Collect artist information
 
@@ -131,30 +131,36 @@ PS: Some tracks may not match.
 
 ## Use from Python
 
-Requires Python 3.10+.
+If you're using Python 3.10 or later, add the package to your project:
 
-To add the package to your project:
 ```bash
 uv add lastfm-export
 ```
 
+With your API key and username set up as in step 2, you can print the songs you listened to over the last seven days:
+
 ```python
 import os
+import time
 
 from lastfm_export.clients.lastfm import LastFMClient
-from lastfm_export.pipelines.lastfm_export import export_scrobbles
+from lastfm_export.pipelines.scrobble_windows import iter_verified_scrobble_windows
 
 lastfm = LastFMClient(
     api_key=os.environ["LASTFM_API_KEY"],
-    username=os.getenv("LASTFM_USERNAME"),
+    username=os.environ["LASTFM_USERNAME"],
     user_agent="my-music-app",
 )
 
-for listen in export_scrobbles(lastfm=lastfm):
-    print(listen.to_record())
-```
+now = int(time.time())
+week_ago = now - 7 * 24 * 60 * 60
 
-This example does not perform the CLI's completeness checks.
+for day in iter_verified_scrobble_windows(
+    lastfm=lastfm, from_unix=week_ago, to_unix=now, period="day"
+):
+    for listen in day.scrobbles:
+        print(f"{listen.artist_name} - {listen.track_name}")
+```
 
 Using the same client, collect artist information:
 
@@ -176,7 +182,9 @@ print(summary)
 
 Use `lastfm-export --help` or add `--help` to any command to see its options.
 
-If Last.fm denies access, check that **Hide recent listening information** is disabled in your [privacy settings](https://www.last.fm/settings/privacy).
+If Last.fm says your listening history is private, check that **Hide recent listening information** is disabled in your [privacy settings](https://www.last.fm/settings/privacy).
+
+If the export stops because it couldn't verify your scrobbles, your existing file is safe. Try running the same command again.
 
 If you have any questions or suggestions, feel free to [open an issue](https://github.com/Tyainss/lastfm-export/issues)!
 

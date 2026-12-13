@@ -293,3 +293,52 @@ def test_transport_exceptions_do_not_expose_credential_bearing_url():
     assert secret not in str(caught.value)
     assert caught.value.payload is None
     assert caught.value.retryable
+
+
+@responses.activate
+def test_pro_denial_stops_artist_collection_and_redacts_key(tmp_path):
+    from lastfm_export.errors import CollectionError
+    from lastfm_export.models import ArtistInput
+    from lastfm_export.pipelines.artist_metadata import collect_artist_metadata
+
+    responses.get(
+        LASTFM_URL,
+        status=403,
+        json={"error": 33, "message": "Pro Required - private-api-key"},
+    )
+    client = LastFMClient(api_key="private-api-key", user_agent="tests")
+    out = tmp_path / "artists"
+    with pytest.raises(CollectionError, match="active Pro subscription") as caught:
+        collect_artist_metadata(
+            out=out, artists=[ArtistInput("A"), ArtistInput("B")], lastfm=client
+        )
+    assert len(responses.calls) == 1
+    assert "private-api-key" not in str(caught.value)
+    assert "private-api-key" not in (out / "results.ndjson").read_text()
+
+
+@pytest.mark.parametrize(
+    "code,message,pro",
+    [
+        (33, "Pro Required", True),
+        (
+            "33",
+            "Pro Required - The owner of this API key must have an active Pro subscription to call this method",
+            True,
+        ),
+        (33, "Unknown", False),
+        (10, "Pro Required", False),
+    ],
+)
+@responses.activate
+def test_only_explicit_pro_denials_get_subscription_guidance(code, message, pro):
+    responses.get(LASTFM_URL, status=403, json={"error": code, "message": message})
+    client = LastFMClient(
+        api_key="private-api-key", user_agent="tests", username="test"
+    )
+    with pytest.raises(HttpRequestError) as caught:
+        client.get_user_info()
+    assert ("active Pro subscription" in str(caught.value)) is pro
+    assert caught.value.provider_code == int(code)
+    assert not caught.value.retryable
+    assert len(responses.calls) == 1

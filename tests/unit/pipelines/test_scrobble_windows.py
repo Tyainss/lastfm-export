@@ -253,3 +253,52 @@ def test_legacy_daily_collector_still_rejects_replayed_pages():
     assert not records
     assert not reports[0].ok
     assert {call["limit"] for call in http.calls} == {2, 3}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("page", "1"),
+        ("page", True),
+        ("totalPages", "3"),
+        ("totalPages", 0),
+        ("perPage", "2"),
+        ("perPage", 0),
+        ("total", 2.5),
+        ("total", "3"),
+    ],
+)
+def test_invalid_second_page_metadata_is_rejected(field, value):
+    class BadMetadata(PagedHttp):
+        def get_response(self, url, *, params, **kwargs):
+            result = super().get_response(url, params=params, **kwargs)
+            if params["page"] == 2:
+                result.payload["recenttracks"]["@attr"][field] = value
+            return result
+
+    client = LastFMClient(
+        api_key="key",
+        username="u",
+        user_agent="tests",
+        http=BadMetadata([track(2), track(1)]),
+    )
+    result = client.fetch_recent_tracks_window(from_unix=0, to_unix=2, page_size=1)
+    assert any("invalid pagination" in v for v in result.report.violations)
+
+
+def test_nonadjacent_equal_pages_retry_preserves_legitimate_occurrences():
+    events = [track(1, "A"), track(1, "B"), track(1, "A")]
+    http = PagedHttp(events)
+    client = LastFMClient(api_key="key", username="u", user_agent="tests", http=http)
+    rejected = []
+    records, reports = collect_verified_scrobbles(
+        lastfm=client,
+        from_unix=1,
+        to_unix=1,
+        page_size=1,
+        on_window_retry=rejected.append,
+    )
+    assert rejected[0].violations == ["exact raw-payload overlap at page 3"]
+    assert reports[0].ok
+    assert [r.raw for r in records] == events
+    assert [call["limit"] for call in http.calls] == [1, 1, 1, 2, 2]

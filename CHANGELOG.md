@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Detect inconsistent pagination and replayed pages in verified scrobble exports.
+- Preserve recorded integrity warnings across incremental exports.
+- Recover additional listens at the newest saved timestamp during verified CLI resume and stop if saved occurrences cannot be reconciled.
+- Explain explicit Last.fm Pro denials and stop affected artist collections after recording the failure.
+
 ## [0.6.2] - 2026-11-23
 
 ### Added

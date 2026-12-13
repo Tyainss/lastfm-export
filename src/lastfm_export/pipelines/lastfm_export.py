@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
@@ -175,3 +176,31 @@ def collect_verified_scrobbles(
         day -= timedelta(days=1)
 
     return records, reports
+
+
+def _boundary_additions(existing: list[dict], boundary: WindowResult) -> list[Scrobble]:
+    """Match saved occurrences at one second, ignoring optional enrichment."""
+    timestamp = boundary.report.from_unix
+    remaining = Counter(
+        (
+            row["artist_name"],
+            row["track_name"],
+            row.get("album_name") or None,
+            row.get("mbid") or None,
+        )
+        for row in existing
+        if int(row["timestamp_unix"]) == timestamp
+    )
+    additions = []
+    for listen in boundary.scrobbles:
+        key = (listen.artist_name, listen.track_name, listen.album_name, listen.mbid)
+        if remaining[key]:
+            remaining[key] -= 1
+        else:
+            additions.append(listen)
+    if any(remaining.values()):
+        boundary.report.violations.append(
+            "Last.fm did not return all saved listens at the resume timestamp"
+        )
+        return []
+    return additions

@@ -26,6 +26,16 @@ class _FakeLastFMClient:
     def get_user_history_start_unix(self):
         return 2
 
+    def fetch_recent_tracks_window(self, *, from_unix, to_unix, page_size):
+        assert from_unix == to_unix
+        artist, title = {0: ("Old", "Old"), 1: ("A", "Old")}.get(
+            from_unix, ("A", "Song")
+        )
+        return WindowResult(
+            [Scrobble(artist, title, None, from_unix)],
+            WindowReport(from_unix, to_unix, 1, 1, 1),
+        )
+
 
 def test_dated_only_export_bounds_the_history_search(monkeypatch, tmp_path):
     from lastfm_export.cli import commands_scrobbles
@@ -769,3 +779,170 @@ def test_cli_transactional_writer_supports_json_and_csv(
     assert result.exit_code == 0
     assert out.exists()
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_resume_carries_published_warnings_across_failed_and_clean_runs(
+    monkeypatch, tmp_path
+):
+    out = tmp_path / "history.ndjson"
+    sidecar = Path(f"{out}.integrity.json")
+    out.write_text('{"timestamp_unix":1}\n')
+    warning = _report("previous problem").to_record()
+    sidecar.write_text(json.dumps({"status": "warnings", "windows": [warning]}))
+    args = ("--resume", "auto", "--integrity-report", "always", "--from-unix", "2")
+    for reports, current in [
+        ([_report("failed attempt")], "failed"),
+        ([], "ok"),
+        ([_report()], "ok"),
+    ]:
+        result = _invoke(monkeypatch, out, [], reports, *args)
+        assert result.exit_code == (1 if current == "failed" else 0)
+        data = json.loads(sidecar.read_text())
+        assert data["current_run_status"] == (current if reports else "no_checks")
+        assert data["status"] == ("failed" if current == "failed" else "warnings")
+        assert data["previous_violations"] == [warning]
+    result = _invoke(monkeypatch, out, _records(), [_report()], "--overwrite")
+    assert result.exit_code == 0
+    assert not sidecar.exists()
+
+
+def test_invalid_report_preserves_output_and_evidence(monkeypatch, tmp_path):
+    out = tmp_path / "history.ndjson"
+    out.write_text('{"timestamp_unix":1}\n')
+    before = out.read_bytes()
+    sidecar = Path(f"{out}.integrity.json")
+    sidecar.write_text("{")
+    result = _invoke(
+        monkeypatch,
+        out,
+        [],
+        [],
+        "--resume",
+        "auto",
+        "--from-unix",
+        "2",
+        "--integrity-report",
+        "always",
+    )
+    assert result.exit_code != 0
+    assert "Cannot read integrity report" in str(result.exception)
+    assert sidecar.read_text() == "{"
+    assert out.read_bytes() == before
+
+
+def test_output_failure_preserves_previous_report(monkeypatch, tmp_path):
+    out = tmp_path / "history.ndjson"
+    sidecar = Path(f"{out}.integrity.json")
+    sidecar.write_text(
+        json.dumps({"status": "failed", "windows": [_report("old").to_record()]})
+    )
+    before = sidecar.read_bytes()
+
+    def fail(**kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "lastfm_export.cli.commands_scrobbles._write_records_transactionally", fail
+    )
+    result = _invoke(
+        monkeypatch, out, _records(), [_report()], "--integrity-report", "always"
+    )
+    assert isinstance(result.exception, OSError)
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize("fmt", ["ndjson", "csv", "json"])
+def test_resume_reconciles_boundary_occurrences_and_is_idempotent(
+    monkeypatch, tmp_path, fmt
+):
+    from lastfm_export.cli import commands_scrobbles as cli
+
+    out = tmp_path / f"history.{fmt}"
+    old = Scrobble("Artist", "Track", None, 10, raw={"old": True})
+    saved = dict(old.to_record(include_raw=True), spotify={"spotify_track_id": "kept"})
+    cli._write_records_transactionally(out=out, fmt=fmt, records=[saved, saved])
+    original = cli._read_existing_records(out, fmt)
+    calls = []
+
+    def fetch(self, *, from_unix, to_unix, page_size):
+        calls.append((from_unix, to_unix))
+        events = [Scrobble("Artist", "Track", None, 10)] * 3 + [
+            Scrobble("Artist", "Track", "Other", 10)
+        ]
+        return WindowResult(events, WindowReport(10, 10, 4, 4, 1))
+
+    monkeypatch.setattr(_FakeLastFMClient, "fetch_recent_tracks_window", fetch)
+    for _ in range(2):
+        result = _invoke(monkeypatch, out, [], [], "--resume", "auto")
+        assert result.exit_code == 0, result.exception
+        rows = cli._read_existing_records(out, fmt)
+        assert len(rows) == 4
+        assert rows[-2:] == original
+        assert rows[1]["album_name"] == "Other"
+    assert calls == [(10, 10), (10, 10)]
+
+
+@pytest.mark.parametrize("policy", ["strict", "warn"])
+def test_changed_boundary_stops_before_publishing_newer_records(
+    monkeypatch, tmp_path, policy
+):
+    out = tmp_path / "history.ndjson"
+    out.write_text(json.dumps(Scrobble("A", "Changed", None, 1).to_record()) + "\n")
+    before = out.read_bytes()
+    result = _invoke(
+        monkeypatch,
+        out,
+        [Scrobble("A", "New", None, 2)],
+        [_report()],
+        "--resume",
+        "auto",
+        "--integrity-policy",
+        policy,
+    )
+    assert result.exit_code == 1
+    assert "Cannot safely reconcile" in result.output
+    assert out.read_bytes() == before
+    assert json.loads(Path(f"{out}.integrity.json").read_text())["status"] == "failed"
+
+
+def test_auto_resume_recovers_same_second_arrival_alongside_new_history(
+    monkeypatch, tmp_path
+):
+    from lastfm_export.cli import commands_scrobbles as cli
+
+    ts = 1700000000
+    events = [
+        Scrobble("A", name, None, t)
+        for name, t in [("new", ts + 1), ("late", ts), ("saved", ts)]
+    ]
+
+    class Client(_FakeLastFMClient):
+        def find_oldest_scrobble_unix(self, *, from_unix, to_unix):
+            assert from_unix == ts + 1
+            return ts + 1
+
+        def fetch_recent_tracks_window(self, *, from_unix, to_unix, page_size):
+            rows = [s for s in events if from_unix <= s.timestamp_unix <= to_unix]
+            return WindowResult(
+                rows, WindowReport(from_unix, to_unix, len(rows), len(rows), 1)
+            )
+
+    monkeypatch.setattr(cli, "LastFMClient", Client)
+    out = tmp_path / "history.json"
+    out.write_text(json.dumps([events[-1].to_record()]))
+    args = [
+        "scrobbles",
+        "export",
+        "--out",
+        str(out),
+        "--username",
+        "u",
+        "--api-key",
+        "test",
+        "--to-unix",
+        str(ts + 1),
+    ]
+    for _ in range(2):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.exception
+        assert json.loads(out.read_text()) == [s.to_record() for s in events]

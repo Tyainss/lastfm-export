@@ -9,6 +9,7 @@ from lastfm_export.clients.http import HttpClient, JsonResponse, validate_base_u
 from lastfm_export.errors import (
     ConfigError,
     HttpRequestError,
+    LastFMProRequiredError,
     LastFMRecentTracksAccessError,
 )
 from lastfm_export.integrity import WindowReport, WindowResult
@@ -528,8 +529,8 @@ class LastFMClient:
         self, *, from_unix: int, to_unix: int, page_size: int = 200
     ) -> WindowResult:
         """Fetch one bounded window while collecting integrity evidence."""
-        if page_size <= 0:
-            raise ValueError("page_size must be > 0")
+        if type(page_size) is not int or not 1 <= page_size <= 200:
+            raise ValueError("page_size must be an integer between 1 and 200")
         if from_unix > to_unix:
             raise ValueError("from_unix must not exceed to_unix")
 
@@ -538,6 +539,9 @@ class LastFMClient:
         page = 1
         previous_raw: list[dict[str, Any]] | None = None
         previous_ts: int | None = None
+        seen_pages: set[bytes] = set()
+        expected_pages = None
+        expected_size = None
 
         while True:
             payload = self._get_recent_tracks_page(
@@ -550,22 +554,59 @@ class LastFMClient:
             if not isinstance(raw_tracks, list):
                 raw_tracks = []
 
-            total_pages = self._extract_total_pages(recent)
-            api_total = self._extract_total(recent)
-            if report.api_total is None:
-                report.api_total = api_total
-            elif api_total != report.api_total:
-                report.violations.append("API total changed between pages")
+            attrs = recent.get("@attr", {})
             report.page_count += 1
+            try:
+                total = _user_count(attrs.get("total"))
+                if (
+                    "page" in attrs
+                    and _user_count(attrs["page"], positive=True) != page
+                ):
+                    raise ValueError("unexpected page number")
+                if "perPage" in attrs:
+                    size = _user_count(attrs["perPage"], positive=True)
+                    if size > page_size or expected_size not in (None, size):
+                        raise ValueError("inconsistent perPage")
+                    expected_size = size
+                if "totalPages" in attrs:
+                    pages = _user_count(attrs["totalPages"])
+                    if expected_pages not in (None, pages):
+                        raise ValueError("totalPages changed")
+                    if (total and pages < page) or (not total and pages > 1):
+                        raise ValueError("inconsistent totalPages")
+                    expected_pages = pages
+                if page == 1:
+                    report.api_total = total
+                elif total != report.api_total:
+                    raise ValueError("API total changed between pages")
+            except ValueError as exc:
+                report.violations.append(f"invalid pagination on page {page}: {exc}")
+                break
 
             if not raw_tracks:
-                if total_pages is None or page < total_pages:
+                if total or (expected_pages is not None and page < expected_pages):
                     report.violations.append(f"empty page {page} before reported end")
                 break
 
-            current_raw = [item for item in raw_tracks if isinstance(item, dict)]
-            if previous_raw and _page_overlap(previous_raw, current_raw):
-                report.violations.append(f"exact raw-payload overlap at page {page}")
+            current_raw = [
+                item
+                for item in raw_tracks
+                if not (
+                    isinstance(item.get("@attr"), dict)
+                    and item["@attr"].get("nowplaying") == "true"
+                )
+            ]
+            if current_raw:
+                signature = hashlib.sha256(
+                    json.dumps(current_raw, sort_keys=True).encode()
+                ).digest()
+                if signature in seen_pages or (
+                    previous_raw and _page_overlap(previous_raw, current_raw)
+                ):
+                    report.violations.append(
+                        f"exact raw-payload overlap at page {page}"
+                    )
+                seen_pages.add(signature)
 
             for item in current_raw:
                 scrobble = self._parse_scrobble(item)
@@ -579,9 +620,12 @@ class LastFMClient:
                 scrobbles.append(scrobble)
 
             previous_raw = current_raw
-            if total_pages is not None and page >= total_pages:
+            if expected_pages is not None and page >= expected_pages:
                 break
-            if total_pages is None and len(raw_tracks) < page_size:
+            if expected_pages is None and (len(scrobbles) >= total or not current_raw):
+                break
+            if page >= max(total, 1):
+                report.violations.append("pagination exceeds reported total")
                 break
             page += 1
 
@@ -871,6 +915,17 @@ def _lastfm_api_error(response: JsonResponse) -> HttpRequestError | None:
         code = int(payload["error"])
     except (TypeError, ValueError):
         code = None
+    message = str(payload.get("message", "")).strip().casefold()
+    if code == 33 and (
+        message == "pro required" or message.startswith("pro required - ")
+    ):
+        return LastFMProRequiredError(
+            "GET",
+            "",
+            message="This Last.fm method requires an active Pro subscription on the account that owns the API key.",
+            provider_code=code,
+            fatal=True,
+        )
     return HttpRequestError(
         "GET",
         "",

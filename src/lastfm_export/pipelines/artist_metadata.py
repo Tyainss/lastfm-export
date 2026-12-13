@@ -13,7 +13,12 @@ from lastfm_export.clients.musicbrainz import (
     MusicBrainzClient,
     artist_search_params,
 )
-from lastfm_export.errors import CollectionError, ConfigError, HttpRequestError
+from lastfm_export.errors import (
+    CollectionError,
+    ConfigError,
+    HttpRequestError,
+    LastFMProRequiredError,
+)
 from lastfm_export.io.artist_metadata import (
     SCHEMA_VERSION,
     CollectionStore,
@@ -336,6 +341,7 @@ def collect_artist_metadata(
             started = _utc_now()
             previous = store.latest.get(identity)
             fatal = False
+            reason = "Provider rejected global credentials/configuration"
             try:
                 response = _collect_request(
                     request, lastfm=lastfm, musicbrainz=musicbrainz
@@ -378,6 +384,8 @@ def collect_artist_metadata(
                     }
                 )
                 fatal = exc.fatal and not not_found
+                if isinstance(exc, LastFMProRequiredError):
+                    reason = exc.message
             else:
                 status, raw = response.status, response.raw_response
                 http_status, provider_code, wire_attempts = (
@@ -417,7 +425,7 @@ def collect_artist_metadata(
                 )
             if fatal:
                 raise CollectionError(
-                    f"Provider rejected global credentials/configuration; failure recorded; "
+                    f"{reason} Failure recorded. "
                     f"failed={sum(result.status == 'failed' for result in store.latest.values())}, "
                     f"remaining={len(plan['requests']) - len(store.latest)}. "
                     "Correct the configuration and resume with retry_failed=True / --retry-failed"
