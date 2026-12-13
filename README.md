@@ -82,6 +82,14 @@ Want to see which songs you marked as loved?
 lastfm-export loved-tracks export --out loved_tracks.csv
 ```
 
+Want to see your top 50 songs from the last month?
+
+```bash
+lastfm-export top-tracks export --period 1month --limit 50 --out top_tracks.csv
+```
+
+You can also use `top-artists` or `top-albums`.
+
 ## Collect artist information
 
 Collect Last.fm tags and similar artists for a list of names. Only `LASTFM_API_KEY` is needed.
