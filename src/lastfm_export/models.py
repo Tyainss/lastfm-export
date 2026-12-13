@@ -36,6 +36,54 @@ class UserTopArtist:
 
 
 @dataclass(frozen=True, slots=True)
+class UserTopTrack:
+    artist_name: str
+    track_name: str
+    playcount: int
+    rank: int | None = None
+    mbid: str | None = None
+    artist_mbid: str | None = None
+    raw: dict[str, Any] | None = None
+
+    def to_record(self, *, include_raw: bool = False) -> dict[str, Any]:
+        record = {
+            "artist_name": self.artist_name,
+            "track_name": self.track_name,
+            "playcount": self.playcount,
+            "rank": self.rank,
+            "mbid": self.mbid,
+            "artist_mbid": self.artist_mbid,
+        }
+        if include_raw:
+            record["raw"] = self.raw
+        return record
+
+
+@dataclass(frozen=True, slots=True)
+class UserTopAlbum:
+    artist_name: str
+    album_name: str
+    playcount: int
+    rank: int | None = None
+    mbid: str | None = None
+    artist_mbid: str | None = None
+    raw: dict[str, Any] | None = None
+
+    def to_record(self, *, include_raw: bool = False) -> dict[str, Any]:
+        record = {
+            "artist_name": self.artist_name,
+            "album_name": self.album_name,
+            "playcount": self.playcount,
+            "rank": self.rank,
+            "mbid": self.mbid,
+            "artist_mbid": self.artist_mbid,
+        }
+        if include_raw:
+            record["raw"] = self.raw
+        return record
+
+
+@dataclass(frozen=True, slots=True)
 class Scrobble:
     """
     A single Last.fm scrobble.

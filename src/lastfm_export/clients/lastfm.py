@@ -20,8 +20,20 @@ from lastfm_export.models import (
     LovedTrack,
     UserProfile,
     Scrobble,
+    UserTopAlbum,
     UserTopArtist,
+    UserTopTrack,
 )
+
+TOP_PERIODS = ("overall", "7day", "1month", "3month", "6month", "12month")
+
+
+def _validate_top_period(period: str) -> None:
+    if not isinstance(period, str) or period not in TOP_PERIODS:
+        raise ValueError(
+            f"Unsupported ranking period. Choose from {', '.join(TOP_PERIODS)}"
+        )
+
 
 logger = logging.getLogger(__name__)
 _UserRecord = TypeVar("_UserRecord")
@@ -236,15 +248,7 @@ class LastFMClient:
         limit: int | None = None,
     ) -> Iterator[UserTopArtist]:
         """Yield a user's ranked artists; limit caps the total records returned."""
-        if not isinstance(period, str) or period not in {
-            "overall",
-            "7day",
-            "1month",
-            "3month",
-            "6month",
-            "12month",
-        }:
-            raise ValueError("Unsupported top-artists period")
+        _validate_top_period(period)
         yield from self._iter_user_records(
             method="user.getTopArtists",
             container="topartists",
@@ -252,6 +256,44 @@ class LastFMClient:
             page_size=page_size,
             limit=limit,
             parse=_parse_user_artist,
+            extra_params={"period": period},
+        )
+
+    def iter_user_top_tracks(
+        self,
+        *,
+        period: str = "overall",
+        page_size: int = 50,
+        limit: int | None = None,
+    ) -> Iterator[UserTopTrack]:
+        """Yield a user's ranked tracks; limit caps the total records returned."""
+        _validate_top_period(period)
+        yield from self._iter_user_records(
+            method="user.getTopTracks",
+            container="toptracks",
+            field="track",
+            page_size=page_size,
+            limit=limit,
+            parse=_parse_user_track,
+            extra_params={"period": period},
+        )
+
+    def iter_user_top_albums(
+        self,
+        *,
+        period: str = "overall",
+        page_size: int = 50,
+        limit: int | None = None,
+    ) -> Iterator[UserTopAlbum]:
+        """Yield a user's ranked albums; limit caps the total records returned."""
+        _validate_top_period(period)
+        yield from self._iter_user_records(
+            method="user.getTopAlbums",
+            container="topalbums",
+            field="album",
+            page_size=page_size,
+            limit=limit,
+            parse=_parse_user_album,
             extra_params={"period": period},
         )
 
@@ -928,18 +970,48 @@ def _parse_user(item: dict[str, Any]) -> LastFMUser:
     return LastFMUser(username=_user_name(item), raw=item)
 
 
-def _parse_user_artist(item: dict[str, Any]) -> UserTopArtist:
-    name = _user_name(item)
-    playcount = _user_count(item["playcount"])
+def _top_rank(item: dict[str, Any]) -> int | None:
     attrs = item.get("@attr", {})
     if not isinstance(attrs, dict):
-        raise ValueError("Invalid artist rank metadata")
-    rank = _user_count(attrs["rank"], positive=True) if "rank" in attrs else None
-    mbid = item.get("mbid")
-    if mbid is not None and not isinstance(mbid, str):
-        raise ValueError("Invalid artist MBID")
+        raise ValueError("Invalid rank metadata")
+    return _user_count(attrs["rank"], positive=True) if "rank" in attrs else None
+
+
+def _parse_user_artist(item: dict[str, Any]) -> UserTopArtist:
     return UserTopArtist(
-        artist_name=name, playcount=playcount, rank=rank, mbid=mbid or None, raw=item
+        artist_name=_user_name(item),
+        playcount=_user_count(item["playcount"]),
+        rank=_top_rank(item),
+        mbid=_optional_text(item.get("mbid")),
+        raw=item,
+    )
+
+
+def _parse_user_track(item: dict[str, Any]) -> UserTopTrack:
+    name = _user_name(item)
+    artist = item["artist"]
+    return UserTopTrack(
+        artist_name=_user_name(artist),
+        track_name=name,
+        playcount=_user_count(item["playcount"]),
+        rank=_top_rank(item),
+        mbid=_optional_text(item.get("mbid")),
+        artist_mbid=_optional_text(artist.get("mbid")),
+        raw=item,
+    )
+
+
+def _parse_user_album(item: dict[str, Any]) -> UserTopAlbum:
+    name = _user_name(item)
+    artist = item["artist"]
+    return UserTopAlbum(
+        artist_name=_user_name(artist),
+        album_name=name,
+        playcount=_user_count(item["playcount"]),
+        rank=_top_rank(item),
+        mbid=_optional_text(item.get("mbid")),
+        artist_mbid=_optional_text(artist.get("mbid")),
+        raw=item,
     )
 
 

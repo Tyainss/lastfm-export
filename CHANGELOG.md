@@ -5,6 +5,7 @@
 ### Added
 
 - Export loved tracks and user profiles from Python or the CLI, including CSV, JSON and NDJSON snapshots with optional raw records.
+- Export Last.fm top artists, tracks and albums for a chosen period from Python or the CLI.
 
 ### Fixed
 

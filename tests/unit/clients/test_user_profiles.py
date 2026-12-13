@@ -6,7 +6,8 @@ from lastfm_export.clients.lastfm import LastFMClient
 from lastfm_export.errors import ConfigError, HttpRequestError
 
 URL = "https://ws.audioscrobbler.com/2.0/"
-OPERATIONS = ["friends", "top_artists", "loved_tracks"]
+RANKINGS = ["top_artists", "top_tracks", "top_albums"]
+OPERATIONS = ["friends", *RANKINGS, "loved_tracks"]
 
 
 def client(**kwargs):
@@ -24,8 +25,10 @@ def records(operation, **kwargs):
 
 def item(name, operation):
     result = {"name": name}
-    if operation == "top_artists":
+    if operation in RANKINGS:
         result.update(playcount="12", mbid="", **{"@attr": {"rank": "1"}})
+    if operation in ("top_tracks", "top_albums"):
+        result["artist"] = {"name": "!!!", "mbid": "id"}
     if operation == "loved_tracks":
         result.update(artist={"name": "!!!"}, date={"uts": "42"})
     return result
@@ -34,6 +37,8 @@ def item(name, operation):
 FIELDS = {
     "friends": ("friends", "user"),
     "top_artists": ("topartists", "artist"),
+    "top_tracks": ("toptracks", "track"),
+    "top_albums": ("topalbums", "album"),
     "loved_tracks": ("lovedtracks", "track"),
 }
 
@@ -67,6 +72,8 @@ def test_pagination_preserves_names_order_and_raw(operation):
     name_field = {
         "friends": "username",
         "top_artists": "artist_name",
+        "top_tracks": "track_name",
+        "top_albums": "album_name",
         "loved_tracks": "track_name",
     }[operation]
     assert [getattr(record, name_field) for record in result] == [
@@ -79,13 +86,7 @@ def test_pagination_preserves_names_order_and_raw(operation):
         assert params["page"] == str(page)
         assert params["limit"] == "2"
         assert params["user"] == "Listener"
-        assert params["method"] == (
-            "user.getFriends"
-            if operation == "friends"
-            else "user.getLovedTracks"
-            if operation == "loved_tracks"
-            else "user.getTopArtists"
-        )
+        assert params["method"] == "user.get" + operation.title().replace("_", "")
         if operation == "friends":
             assert params["recenttracks"] == "0"
         elif operation == "loved_tracks":
@@ -289,9 +290,10 @@ def test_invalid_arguments_make_no_requests(operation, kwargs):
 
 
 @pytest.mark.parametrize("period", ["weekly", None, []])
-def test_invalid_period(period):
+@pytest.mark.parametrize("operation", RANKINGS)
+def test_invalid_period(period, operation):
     with pytest.raises(ValueError):
-        list(records("top_artists", period=period))
+        list(records(operation, period=period))
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
@@ -461,3 +463,40 @@ def test_invalid_love(bad):
     )
     with pytest.raises(HttpRequestError):
         list(records("loved_tracks"))
+
+
+@pytest.mark.parametrize("operation", ["top_tracks", "top_albums"])
+@responses.activate
+def test_ranking_record(operation):
+    row = item("Title", operation)
+    row["@attr"]["rank"] = "9"
+    responses.get(URL, json=payload(operation, [row]))
+    (record,) = records(operation, period="6month")
+    assert responses.calls[0].request.params["period"] == "6month"
+    assert responses.calls[0].request.params["limit"] == "50"
+    assert record.to_record() == {
+        "artist_name": "!!!",
+        FIELDS[operation][1] + "_name": "Title",
+        "playcount": 12,
+        "rank": 9,
+        "mbid": None,
+        "artist_mbid": "id",
+    }
+    assert record.to_record(include_raw=True)["raw"] == row
+
+
+@pytest.mark.parametrize("operation", ["top_tracks", "top_albums"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"artist": {}},
+        {"artist": {"name": "A", "mbid": 3}},
+        {"playcount": -1},
+        {"@attr": {"rank": 0}},
+    ],
+)
+@responses.activate
+def test_invalid_ranking_record(operation, bad):
+    responses.get(URL, json=payload(operation, [{**item("Title", operation), **bad}]))
+    with pytest.raises(HttpRequestError):
+        list(records(operation))

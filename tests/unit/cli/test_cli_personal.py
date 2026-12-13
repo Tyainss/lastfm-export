@@ -98,3 +98,65 @@ def test_failed_second_page_preserves_snapshot(tmp_path):
     )
     assert len(responses.calls) == 2
     assert out.read_text() == "old"
+
+
+@pytest.mark.parametrize("kind", ["artist", "track", "album"])
+@pytest.mark.parametrize("fmt", READERS)
+@responses.activate
+def test_ranking_snapshot(tmp_path, kind, fmt):
+    out = tmp_path / f"snapshot.{fmt}"
+    command = f"top-{kind}s"
+    row = {**TRACK, "playcount": "5", "@attr": {"rank": "1"}}
+
+    def page(rows):
+        return {
+            f"top{kind}s": {
+                kind: rows,
+                "@attr": {"total": str(len(rows)), "totalPages": "1"},
+            }
+        }
+
+    responses.get(URL, json=page([row]))
+    args = ["--period", "3month", "--include-raw"]
+    result = run(command, out, *args)
+    assert result.exit_code == 0, result.output
+    params = responses.calls[0].request.params
+    assert params["period"] == "3month"
+    assert params["limit"] == "500"
+    assert params["method"] == f"user.getTop{kind.title()}s"
+    (record,) = READERS[fmt](out)
+    assert record["period"] == "3month"
+    assert record[kind + "_name"] == "Song"
+    assert str(record["playcount"]) == "5"
+    assert str(record["rank"]) == "1"
+    assert (json.loads(record["raw"]) if fmt == "csv" else record["raw"]) == row
+    assert run(command, out).exit_code != 0
+    assert len(responses.calls) == 1
+    if fmt == "csv":
+        responses.get(URL, json=page([]))
+        assert run(command, out, *args, "--overwrite").exit_code == 0
+        with out.open() as stream:
+            assert list(csv.reader(stream)) == [list(record)]
+
+
+@responses.activate
+def test_ranking_invalid_period_and_failed_page_preserve_snapshot(tmp_path):
+    out = tmp_path / "top.json"
+    out.write_text("old")
+    args = ["top-tracks", out, "--overwrite"]
+    assert run(*args, "--period", "weekly").exit_code != 0
+    assert not responses.calls
+    responses.get(
+        URL,
+        json={
+            "toptracks": {
+                "track": [{**TRACK, "playcount": "2"}],
+                "@attr": {"total": "3", "totalPages": "3"},
+            }
+        },
+    )
+    responses.get(URL, json={"error": 6, "message": "no such page"})
+    assert run(*args, "--page-size", "1", "--limit", "2").exit_code != 0
+    assert len(responses.calls) == 2
+    assert responses.calls[0].request.params["limit"] == "1"
+    assert out.read_text() == "old"
