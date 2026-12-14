@@ -197,7 +197,9 @@ def enrich_spotify_cmd(
         help="Cache new lookups by artist, track and album.",
     ),
     only_missing: bool = typer.Option(
-        False, "--only-missing", help="Skip records that already have spotify data."
+        False,
+        "--only-missing",
+        help="Keep existing Spotify matches without reusing them for other records.",
     ),
     include_raw: bool = typer.Option(
         False,

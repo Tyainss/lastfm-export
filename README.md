@@ -152,7 +152,7 @@ export SPOTIFY_CLIENT_SECRET="your-client-secret"
 lastfm-export enrich spotify --in scrobbles.csv --out scrobbles_spotify.csv
 ```
 
-PS: Some tracks may not match.
+Spotify matches are best guesses. Use `--only-missing` to keep existing matches and look up only the gaps.
 
 ## Use from Python
 

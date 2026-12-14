@@ -14,6 +14,11 @@
 - Preserve recorded integrity warnings across incremental exports.
 - Recover additional listens at the newest saved timestamp during verified CLI resume and stop if saved occurrences cannot be reconciled.
 - Explain explicit Last.fm Pro denials and stop affected artist collections after recording the failure.
+- Reject incompatible files when resuming scrobble exports.
+- Preserve later CSV columns and separate appended NDJSON records during Spotify enrichment.
+- Match Spotify tracks by title and credited artist, prefer the supplied album and cache each release separately. Some ambiguous tracks may now be left unmatched.
+- Keep existing Spotify matches with `--only-missing` without copying them to other listens.
+- Stop Spotify searches on exhausted quota, excessive retry delays or malformed results.
 
 ## [0.6.2] - 2026-11-23
 
