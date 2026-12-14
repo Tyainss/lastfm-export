@@ -1,6 +1,10 @@
 import typer
 
-from lastfm_export.cli.commands_artists import enrich_artists_cmd
+from lastfm_export.cli.commands_artists import (
+    enrich_albums_cmd,
+    enrich_artists_cmd,
+    enrich_tracks_cmd,
+)
 from lastfm_export.cli.commands_enrich import enrich_app
 from lastfm_export.cli.commands_personal import (
     loved_tracks_app,
@@ -32,6 +36,8 @@ app.add_typer(top_tracks_app, name="top-tracks")
 app.add_typer(top_albums_app, name="top-albums")
 app.add_typer(enrich_app, name="enrich")
 enrich_app.command("artists")(enrich_artists_cmd)
+enrich_app.command("tracks")(enrich_tracks_cmd)
+enrich_app.command("albums")(enrich_albums_cmd)
 
 
 def main() -> None:
