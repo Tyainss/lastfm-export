@@ -446,3 +446,43 @@ def test_cli_enrich_spotify_can_include_raw(monkeypatch, tmp_path: Path):
     assert result.exit_code == 0
     record = json.loads(out.read_text(encoding="utf-8"))
     assert record["spotify"]["raw"] == spotify_raw
+
+
+@pytest.mark.parametrize("fmt", ["ndjson", "csv"])
+def test_enrichment_preserves_late_fields_and_ndjson_separator(tmp_path, fmt):
+    source = tmp_path / "source.ndjson"
+    out = tmp_path / f"out.{fmt}"
+    row = {
+        "artist_name": "A",
+        "track_name": "T",
+        "timestamp_unix": 2,
+        "spotify": {"spotify_track_id": "existing"},
+    }
+    later = dict(row, timestamp_unix=1, raw={"name": "T"}, extra="keep")
+    ndjson_sink(source)([row, later])
+    if fmt == "ndjson":
+        out.write_text(json.dumps(row))
+    result = runner.invoke(
+        app,
+        [
+            "enrich",
+            "spotify",
+            "--in",
+            str(source),
+            "--out",
+            str(out),
+            "--only-missing",
+            "--client-id",
+            "test",
+            "--client-secret",
+            "test",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    if fmt == "ndjson":
+        assert list(read_ndjson_records(out)) == [row, row, later]
+    else:
+        first, last = list(read_csv_records(out))
+        assert first["raw"] == first["extra"] == ""
+        assert json.loads(last["raw"]) == later["raw"]
+        assert last["extra"] == "keep"

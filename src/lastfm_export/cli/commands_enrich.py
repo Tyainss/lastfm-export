@@ -12,6 +12,7 @@ from lastfm_export.clients.spotify import SpotifyClient
 from lastfm_export.cli.progress import ProgressReporter
 from lastfm_export.errors import ConfigError
 from lastfm_export.cli._common import (
+    _write_records_transactionally,
     ensure_overwrite_allowed,
     get_env_or_value,
     infer_format,
@@ -21,7 +22,7 @@ from lastfm_export.io.readers import (
     read_json_records,
     read_ndjson_records,
 )
-from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
+from lastfm_export.io.sinks import ndjson_sink
 from lastfm_export.models import Scrobble, SpotifyTrackEnrichment
 
 enrich_app = typer.Typer(no_args_is_help=True)
@@ -100,26 +101,25 @@ def _read_csv_scrobbles(path: Path) -> Iterator[Record]:
         yield record
 
 
-def _resolve_sink(
-    out: Path, fmt: str, *, overwrite: bool
-) -> Callable[[Iterable[Record]], None]:
-    if fmt == "ndjson":
-        return ndjson_sink(out, overwrite=overwrite)
-    if fmt == "json":
-        return json_sink(out, overwrite=overwrite)
-    if fmt == "csv":
-        return csv_sink(out, overwrite=overwrite)
-    raise ConfigError(f"Unsupported output format: {fmt}")
-
-
 def _write_enriched_records(
     out: Path, fmt: str, records: Iterable[Record], *, overwrite: bool
 ) -> None:
+    if fmt not in {"csv", "json", "ndjson"}:
+        raise ConfigError(f"Unsupported output format: {fmt}")
+    if fmt != "ndjson":
+        # CSV needs the union of columns, including optional fields in later rows.
+        _write_records_transactionally(out=out, fmt=fmt, records=list(records))
+        return
     temporary = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     try:
-        if fmt == "ndjson" and out.exists() and not overwrite:
+        if out.exists() and not overwrite:
             shutil.copyfile(out, temporary)
-        _resolve_sink(temporary, fmt, overwrite=overwrite)(records)
+            with temporary.open("rb+") as stream:
+                if stream.seek(0, os.SEEK_END):
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
+        ndjson_sink(temporary)(records)
         os.replace(temporary, out)
     finally:
         temporary.unlink(missing_ok=True)
