@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.7.0] - 2026-12-14
+
 ### Added
 
 - Export loved tracks and user profiles from Python or the CLI, including CSV, JSON and NDJSON snapshots with optional raw records.
