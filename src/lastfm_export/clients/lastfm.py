@@ -14,7 +14,10 @@ from lastfm_export.errors import (
 )
 from lastfm_export.integrity import WindowReport, WindowResult
 from lastfm_export.models import (
+    AlbumInput,
     ArtistInput,
+    MetadataResponse,
+    TrackInput,
     ArtistMetadataResponse,
     LastFMUser,
     LovedTrack,
@@ -41,7 +44,7 @@ _UserRecord = TypeVar("_UserRecord")
 
 class LastFMClient:
     """
-    Last.fm API client for scrobbles and public artist metadata.
+    Last.fm API client for scrobbles and public music metadata.
 
     Notes:
     - `iter_recent_tracks()` yields scrobbles newest -> oldest, matching API order.
@@ -112,6 +115,98 @@ class LastFMClient:
             limit=limit,
         )
 
+    def get_track_info(
+        self,
+        *,
+        artist_name: str,
+        track_name: str,
+        track_mbid: str | None = None,
+        autocorrect: bool = False,
+    ) -> MetadataResponse:
+        """Fetch public track info including toptags when available.
+
+        A supplied track MBID replaces both names in the request. Last.fm may
+        return another identifier or album. The raw payload is preserved.
+        """
+        return self._get_music_metadata(
+            "track.getInfo",
+            TrackInput(artist_name, track_name, track_mbid),
+            autocorrect=autocorrect,
+        )
+
+    def get_similar_tracks(
+        self,
+        *,
+        artist_name: str,
+        track_name: str,
+        track_mbid: str | None = None,
+        limit: int = 25,
+        autocorrect: bool = False,
+    ) -> MetadataResponse:
+        """Return up to limit similar tracks in source order, including match scores."""
+        return self._get_music_metadata(
+            "track.getSimilar",
+            TrackInput(artist_name, track_name, track_mbid),
+            autocorrect=autocorrect,
+            limit=limit,
+        )
+
+    def get_album_info(
+        self,
+        *,
+        artist_name: str,
+        album_name: str,
+        album_mbid: str | None = None,
+        autocorrect: bool = False,
+    ) -> MetadataResponse:
+        """Fetch album info, including tags and tracklist when available.
+
+        A supplied album MBID replaces both names. No fallback lookup is made.
+        """
+        return self._get_music_metadata(
+            "album.getInfo",
+            AlbumInput(artist_name, album_name, album_mbid),
+            autocorrect=autocorrect,
+        )
+
+    def _get_music_metadata(
+        self,
+        method: str,
+        item: TrackInput | AlbumInput,
+        *,
+        autocorrect: bool,
+        limit: int | None = None,
+    ) -> MetadataResponse:
+        params = music_metadata_params(
+            method, item, autocorrect=autocorrect, limit=limit
+        )
+        response = self._metadata_request(params)
+        try:
+            status = _music_metadata_status(method, response.payload)
+        except ValueError:
+            raise HttpRequestError(
+                "GET",
+                self.base_url,
+                response.status_code,
+                f"Malformed {method} response",
+                payload=response.payload,
+                attempts=response.attempts,
+            ) from None
+        return MetadataResponse(
+            status, response.payload, response.status_code, response.attempts
+        )
+
+    def _metadata_request(self, params: dict[str, Any]) -> JsonResponse:
+        validate_base_url(self.base_url)
+        if not self.api_key or not self.api_key.strip():
+            raise ConfigError("A Last.fm API key is required")
+        return self.http.get_response(
+            self.base_url,
+            params={**params, "api_key": self.api_key},
+            response_error=_lastfm_api_error,
+            secrets=(self.api_key,),
+        )
+
     def _get_artist_metadata(
         self,
         method: str,
@@ -121,20 +216,12 @@ class LastFMClient:
         limit: int | None = None,
         lang: str | None = None,
     ) -> ArtistMetadataResponse:
-        validate_base_url(self.base_url)
         if not isinstance(autocorrect, bool):
             raise ValueError("autocorrect must be boolean")
-        if not self.api_key or not self.api_key.strip():
-            raise ConfigError("A Last.fm API key is required")
         params = artist_metadata_params(
             method, artist, autocorrect=autocorrect, limit=limit, lang=lang
         )
-        response = self.http.get_response(
-            self.base_url,
-            params={**params, "api_key": self.api_key},
-            response_error=_lastfm_api_error,
-            secrets=(self.api_key,),
-        )
+        response = self._metadata_request(params)
         payload = response.payload
         if method == "artist.getInfo":
             artist_info = payload.get("artist") if isinstance(payload, dict) else None
@@ -315,7 +402,7 @@ class LastFMClient:
         """Return the account and library statistics reported by Last.fm."""
         user = self.get_user_info()["user"]
         try:
-            name = _user_name(user)
+            name = _required_name(user)
             if name.casefold() != self._require_username().casefold():
                 raise ValueError("Response belongs to another user")
             registered = user.get("registered")
@@ -928,7 +1015,7 @@ def _user_count(value: Any, *, positive: bool = False) -> int:
     return count
 
 
-def _user_name(item: dict[str, Any]) -> str:
+def _required_name(item: dict[str, Any]) -> str:
     if (
         not isinstance(item, dict)
         or not isinstance(item.get("name"), str)
@@ -949,13 +1036,13 @@ def _optional_text(value: Any) -> str | None:
 
 
 def _parse_loved_track(item: dict[str, Any]) -> LovedTrack:
-    name = _user_name(item)
+    name = _required_name(item)
     artist = item["artist"]
     date = item.get("date")
     if date is not None and not isinstance(date, dict):
         raise ValueError("Invalid love date")
     return LovedTrack(
-        artist_name=_user_name(artist),
+        artist_name=_required_name(artist),
         track_name=name,
         loved_at_unix=_optional_count(date.get("uts") if date else None),
         mbid=_optional_text(item.get("mbid")),
@@ -967,7 +1054,7 @@ def _parse_loved_track(item: dict[str, Any]) -> LovedTrack:
 
 
 def _parse_user(item: dict[str, Any]) -> LastFMUser:
-    return LastFMUser(username=_user_name(item), raw=item)
+    return LastFMUser(username=_required_name(item), raw=item)
 
 
 def _top_rank(item: dict[str, Any]) -> int | None:
@@ -979,7 +1066,7 @@ def _top_rank(item: dict[str, Any]) -> int | None:
 
 def _parse_user_artist(item: dict[str, Any]) -> UserTopArtist:
     return UserTopArtist(
-        artist_name=_user_name(item),
+        artist_name=_required_name(item),
         playcount=_user_count(item["playcount"]),
         rank=_top_rank(item),
         mbid=_optional_text(item.get("mbid")),
@@ -988,10 +1075,10 @@ def _parse_user_artist(item: dict[str, Any]) -> UserTopArtist:
 
 
 def _parse_user_track(item: dict[str, Any]) -> UserTopTrack:
-    name = _user_name(item)
+    name = _required_name(item)
     artist = item["artist"]
     return UserTopTrack(
-        artist_name=_user_name(artist),
+        artist_name=_required_name(artist),
         track_name=name,
         playcount=_user_count(item["playcount"]),
         rank=_top_rank(item),
@@ -1002,10 +1089,10 @@ def _parse_user_track(item: dict[str, Any]) -> UserTopTrack:
 
 
 def _parse_user_album(item: dict[str, Any]) -> UserTopAlbum:
-    name = _user_name(item)
+    name = _required_name(item)
     artist = item["artist"]
     return UserTopAlbum(
-        artist_name=_user_name(artist),
+        artist_name=_required_name(artist),
         album_name=name,
         playcount=_user_count(item["playcount"]),
         rank=_top_rank(item),
@@ -1026,6 +1113,69 @@ def _page_overlap(
         if left[-size:] == right[:size]:
             return True
     return False
+
+
+def music_metadata_params(
+    method: str,
+    item: TrackInput | AlbumInput,
+    *,
+    autocorrect: bool,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Build the same credential-free parameters for planning and execution."""
+    if not isinstance(autocorrect, bool):
+        raise ValueError("autocorrect must be boolean")
+    params = {"method": method, "format": "json", "autocorrect": int(autocorrect)}
+    if isinstance(item, TrackInput):
+        mbid = item.track_mbid
+        names = {"artist": item.artist_name, "track": item.track_name}
+    else:
+        mbid = item.album_mbid
+        names = {"artist": item.artist_name, "album": item.album_name}
+    params.update({"mbid": mbid} if mbid else names)
+    if method == "track.getSimilar":
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        params["limit"] = limit
+    return params
+
+
+def _named_items(block: Any, field: str) -> list[dict[str, Any]]:
+    items = block.get(field) if isinstance(block, dict) else None
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list):
+        raise ValueError("Missing or invalid list")
+    for item in items:
+        _required_name(item)
+    return items
+
+
+def _music_metadata_status(method: str, payload: Any) -> str:
+    if not isinstance(payload, dict):
+        raise ValueError("Missing payload")
+    if method == "track.getSimilar":
+        tracks = _named_items(payload.get("similartracks"), "track")
+        for track in tracks:
+            _required_name(track.get("artist"))
+        return "success" if tracks else "empty"
+
+    entity = method.split(".")[0]
+    info = payload.get(entity)
+    _required_name(info)
+    if entity == "track":
+        _required_name(info.get("artist"))
+        tags = info.get("toptags")
+    else:
+        artist = info.get("artist")
+        if not isinstance(artist, str) or not artist.strip():
+            raise ValueError("Missing album artist")
+        tags = info.get("tags")
+        if info.get("tracks") not in (None, ""):
+            _named_items(info["tracks"], "track")
+    if tags not in (None, ""):
+        _named_items(tags, "tag")
+    return "success"
 
 
 def artist_metadata_params(
