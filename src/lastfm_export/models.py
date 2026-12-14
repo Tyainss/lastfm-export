@@ -262,6 +262,40 @@ class ArtistMetadataResult:
         return asdict(self)
 
 
+# Keep ArtistMetadataResult's positional constructor and serialized fields intact.
+@dataclass(frozen=True, slots=True)
+class _MusicMetadataResult:
+    schema_version: int
+    collection_id: str
+    request_id: str
+    attempt: int
+    provider: str
+    endpoint: str
+    base_url: str
+    request_params: dict[str, Any]
+    started_at: str
+    collected_at: str
+    status: str
+    http_status: int | None
+    provider_code: int | None
+    wire_attempts: int
+    raw_response: Any
+    error: dict[str, Any] | None
+
+    def to_record(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackMetadataResult(_MusicMetadataResult):
+    input_track: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class AlbumMetadataResult(_MusicMetadataResult):
+    input_album: dict[str, Any]
+
+
 @dataclass(frozen=True, slots=True)
 class LovedTrack:
     artist_name: str
