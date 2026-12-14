@@ -3,7 +3,7 @@
 Export your **Last.fm** listening history and collect music information for your own analysis.
 
 - Save your scrobbles (and more) as CSV, JSON or NDJSON.
-- Collect artist information from Last.fm and MusicBrainz.
+- Collect track, album and artist information from Last.fm, plus artist details from MusicBrainz.
 - Add Spotify track information to an existing export.
 
 Use it from the command line or in Python.
@@ -90,7 +90,7 @@ lastfm-export top-tracks export --period 1month --limit 50 --out top_tracks.csv
 
 You can also use `top-artists` or `top-albums`.
 
-## Collect artist information
+## Collect music information
 
 Collect Last.fm tags and similar artists for a list of names. Only `LASTFM_API_KEY` is needed.
 
@@ -116,6 +116,17 @@ lastfm-export enrich artists --out artist_metadata --resume
 ```
 
 Add `--retry-failed` to retry failed requests. Use a new output folder to refresh completed results.
+
+### Tracks and albums
+
+For tracks, create `tracks.csv` with columns `artist_name,track_name`. For albums, use `artist_name,album_name` in `albums.csv`.
+
+```bash
+lastfm-export enrich tracks --in tracks.csv --out track_metadata
+lastfm-export enrich albums --in albums.csv --out album_metadata
+```
+
+Both include tags when available. To collect similar tracks too, add `--operation lastfm_info --operation lastfm_similar` to the tracks command.
 
 ### MusicBrainz (optional)
 
