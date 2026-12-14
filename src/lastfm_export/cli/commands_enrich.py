@@ -24,14 +24,11 @@ from lastfm_export.io.readers import (
 )
 from lastfm_export.io.sinks import ndjson_sink
 from lastfm_export.models import Scrobble, SpotifyTrackEnrichment
+from lastfm_export.pipelines.spotify_enrich import _spotify_key
 
 enrich_app = typer.Typer(no_args_is_help=True)
 
 Record = Dict[str, Any]
-
-
-def _norm_key(value: str) -> str:
-    return " ".join(value.split()).strip().lower()
 
 
 def _record_to_scrobble(rec: Record) -> Scrobble:
@@ -52,25 +49,6 @@ def _record_to_scrobble(rec: Record) -> Scrobble:
         album_name=rec.get("album_name"),
         timestamp_unix=int(ts),
         mbid=rec.get("mbid"),
-        raw=raw if isinstance(raw, dict) else None,
-    )
-
-
-def _spotify_from_record(value: Any) -> Optional[SpotifyTrackEnrichment]:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        return None
-    track_id = value.get("spotify_track_id")
-    if not track_id:
-        return None
-    raw = value.get("raw")
-    return SpotifyTrackEnrichment(
-        spotify_track_id=str(track_id),
-        spotify_artist_id=value.get("spotify_artist_id"),
-        spotify_album_id=value.get("spotify_album_id"),
-        spotify_track_url=value.get("spotify_track_url"),
-        popularity=value.get("popularity"),
         raw=raw if isinstance(raw, dict) else None,
     )
 
@@ -154,25 +132,26 @@ def _iter_enriched_records(
     stats: SpotifyEnrichStats,
     on_record: Optional[Callable[[SpotifyEnrichStats], None]] = None,
 ) -> Iterator[Record]:
-    cache: Dict[Tuple[str, str], Optional[SpotifyTrackEnrichment]] = {}
+    cache: Dict[Tuple[str, str, str], Optional[SpotifyTrackEnrichment]] = {}
 
     for rec in records:
         stats.records_total += 1
 
         sc = _record_to_scrobble(rec)
-        key = (_norm_key(sc.artist_name), _norm_key(sc.track_name))
+        existing = rec.get("spotify")
+        if (
+            only_missing
+            and isinstance(existing, dict)
+            and existing.get("spotify_track_id")
+        ):
+            # Earlier matches may have used different rules. Only cache fresh lookups.
+            stats.records_skipped_existing += 1
+            if on_record is not None:
+                on_record(stats)
+            yield rec
+            continue
 
-        if only_missing:
-            existing = _spotify_from_record(rec.get("spotify"))
-            if existing is not None:
-                stats.records_skipped_existing += 1
-                if dedupe:
-                    cache[key] = existing
-                if on_record is not None:
-                    on_record(stats)
-                yield rec
-                continue
-
+        key = _spotify_key(sc)
         if dedupe and key in cache:
             stats.cache_hits += 1
             enrichment = cache[key]
@@ -181,6 +160,7 @@ def _iter_enriched_records(
             enrichment = spotify.build_track_enrichment(
                 track_name=sc.track_name,
                 artist_name=sc.artist_name,
+                album_name=sc.album_name,
             )
             if enrichment is None:
                 stats.spotify_misses += 1
@@ -212,7 +192,9 @@ def enrich_spotify_cmd(
     ),
     overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite output file."),
     dedupe: bool = typer.Option(
-        True, "--dedupe/--no-dedupe", help="Cache lookups by (artist, track)."
+        True,
+        "--dedupe/--no-dedupe",
+        help="Cache new lookups by artist, track and album.",
     ),
     only_missing: bool = typer.Option(
         False, "--only-missing", help="Skip records that already have spotify data."

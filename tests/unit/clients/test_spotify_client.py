@@ -1,7 +1,10 @@
 from typing import Any, Dict, List
 
 
+import pytest
+
 from lastfm_export.clients.spotify import SpotifyClient
+from lastfm_export.errors import HttpRequestError
 from lastfm_export.models import SpotifyTrackEnrichment
 
 
@@ -101,7 +104,8 @@ def test_build_track_enrichment_maps_fields(monkeypatch):
                     "items": [
                         {
                             "id": "track_id",
-                            "artists": [{"id": "artist_id"}],
+                            "name": "Song",
+                            "artists": [{"id": "artist_id", "name": "Artist"}],
                             "album": {"id": "album_id"},
                             "external_urls": {
                                 "spotify": "https://open.spotify.com/track/track_id"
@@ -141,3 +145,132 @@ def test_clean_artist_name_basic_cases():
     assert SpotifyClient._clean_artist_name("Artist [Live]") == "Artist"
     assert SpotifyClient._clean_artist_name("Artist X Other") == "Artist"
     assert SpotifyClient._clean_artist_name("Artist") == "Artist"
+
+
+def _track(title, album="Album", artist="Artist"):
+    return {
+        "id": album,
+        "name": title,
+        "artists": [{"name": artist, "id": "a"}],
+        "album": {"name": album, "id": album},
+    }
+
+
+def _spotify(payload):
+    client = SpotifyClient(
+        client_id="id", client_secret="sec", user_agent="ua", http=_FakeHttp([payload])
+    )
+    client._token = "TOKEN"
+    client._token_expiry_unix = float("inf")
+    return client
+
+
+@pytest.mark.parametrize(
+    "release,expected",
+    [
+        ("Album", "Album"),
+        ("Song (Radio Edit)", "Song (Radio Edit) [feat. Guest]"),
+        (None, "Album"),
+    ],
+)
+def test_select_release_from_one_search(release, expected):
+    edit = _track("Song (Radio Edit) [feat. Guest]", "Song (Radio Edit) [feat. Guest]")
+    album = _track("Song (feat. Guest)")
+    client = _spotify({"tracks": {"items": [edit, album]}})
+    result = client.build_track_enrichment(
+        track_name="Song", artist_name="Artist", album_name=release
+    )
+    assert result.spotify_track_id == expected
+    assert result.raw == (album if expected == "Album" else edit)
+    assert len(client.http.calls) == 1
+    assert client.http.calls[0]["params"]["limit"] == 5
+
+
+def test_prefer_album_and_assign_requested_credit():
+    item = _track("Song (ft. Guest)", "EP")
+    item["artists"].append({"name": "Guest", "id": "guest-id"})
+    client = _spotify({"tracks": {"items": [_track("Song", artist="Guest"), item]}})
+    result = client.build_track_enrichment(
+        track_name=" song ", artist_name="GUEST", album_name=" ep "
+    )
+    assert result.spotify_artist_id == "guest-id"
+    assert result.raw == item
+
+
+@pytest.mark.parametrize(
+    "track",
+    [
+        _track("Wrong"),
+        _track("Song", artist="Other"),
+        _track("Song - Live"),
+        _track("Song (Radio Edit)"),
+        _track("Song - Remix"),
+        _track("Song (Taylor's Version)"),
+        _track("Song - Remastered 2009"),
+        _track("Song - Acoustic"),
+    ],
+)
+def test_reject_unrelated_or_different_version_even_on_same_album(track):
+    client = _spotify({"tracks": {"items": [track]}})
+    assert (
+        client.build_track_enrichment(
+            track_name="Song", artist_name="Artist", album_name="Album"
+        )
+        is None
+    )
+
+
+def test_version_and_spotify_order_preserved():
+    wanted = _track("Song (Taylor\u2019s Version)", "EP")
+    client = _spotify(
+        {
+            "tracks": {
+                "items": [
+                    _track("Song"),
+                    wanted,
+                    _track("Song (Taylor's Version)", "Other"),
+                ]
+            }
+        }
+    )
+    assert (
+        client.build_track_enrichment(
+            track_name="Song (Taylor's Version)", artist_name="Artist"
+        ).raw
+        == wanted
+    )
+
+
+def test_empty_search_is_a_miss():
+    client = _spotify({"tracks": {"items": []}})
+    assert (
+        client.build_track_enrichment(track_name="Song", artist_name="Artist") is None
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        None,
+        {"tracks": {}},
+        {"tracks": {"items": None}},
+        {"tracks": {"items": [None]}},
+        {"tracks": {"items": [{}]}},
+        {"tracks": {"items": [dict(_track("Song"), artists=[])]}},
+    ],
+)
+def test_malformed_response_is_not_a_miss(payload):
+    client = _spotify(payload)
+    with pytest.raises(HttpRequestError, match="Malformed Spotify"):
+        client.build_track_enrichment(track_name="Song", artist_name="Artist")
+
+
+def test_missing_requested_radio_edit_does_not_fall_back_to_album_cut():
+    client = _spotify({"tracks": {"items": [_track("Song")]}})
+    assert (
+        client.build_track_enrichment(
+            track_name="Song", artist_name="Artist", album_name="Song (Radio Edit)"
+        )
+        is None
+    )

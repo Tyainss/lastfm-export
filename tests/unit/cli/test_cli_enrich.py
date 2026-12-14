@@ -5,7 +5,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from lastfm_export.cli.app import app
-from lastfm_export.cli.commands_enrich import _record_to_scrobble, _spotify_from_record
+from lastfm_export.cli.commands_enrich import _record_to_scrobble
 from lastfm_export.models import SpotifyTrackEnrichment
 from lastfm_export.io.readers import (
     read_csv_records,
@@ -167,7 +167,7 @@ def test_csv_only_missing_preserves_existing_nested_data(monkeypatch, tmp_path, 
         def __init__(self, **kwargs):
             pass
 
-        def build_track_enrichment(self, *, track_name, artist_name):
+        def build_track_enrichment(self, *, track_name, artist_name, album_name):
             calls.append(track_name)
             return SpotifyTrackEnrichment("new-id", None, None, None)
 
@@ -257,21 +257,61 @@ def test_record_rehydration_only_uses_explicit_raw_payloads():
     assert _record_to_scrobble(record_without_raw).raw is None
 
 
-def test_spotify_rehydration_only_uses_explicit_raw_payload():
-    spotify_raw = {"id": "sid", "name": "T"}
-    value = {
-        "spotify_track_id": "sid",
-        "spotify_artist_id": None,
-        "spotify_album_id": None,
-        "spotify_track_url": None,
-        "popularity": 10,
-        "raw": spotify_raw,
-    }
+@pytest.mark.parametrize("include_raw", [True, False])
+def test_only_missing_never_seeds_or_overwrites_fresh_matches(
+    monkeypatch, tmp_path, include_raw
+):
+    source = tmp_path / "input.ndjson"
+    out = tmp_path / "output.json"
+    base = dict(
+        artist_name="A", track_name="Song", album_name="Album", timestamp_unix=1
+    )
+    legacy = dict(base, spotify={"spotify_track_id": "old", "other": "preserve"})
+    legacy_raw = dict(
+        base, spotify={"spotify_track_id": "wrong", "raw": {"id": "wrong"}}
+    )
+    ndjson_sink(source)([legacy, base, legacy_raw, base, dict(base, album_name="EP")])
+    calls = []
 
-    value_without_raw = {k: v for k, v in value.items() if k != "raw"}
+    class Spotify:
+        def __init__(self, **kwargs):
+            pass
 
-    assert _spotify_from_record(value).raw == spotify_raw
-    assert _spotify_from_record(value_without_raw).raw is None
+        def build_track_enrichment(self, *, track_name, artist_name, album_name):
+            calls.append(album_name)
+            return SpotifyTrackEnrichment(
+                album_name, None, None, None, raw={"id": album_name}
+            )
+
+    monkeypatch.setattr("lastfm_export.cli.commands_enrich.SpotifyClient", Spotify)
+    args = [
+        "enrich",
+        "spotify",
+        "--in",
+        str(source),
+        "--out",
+        str(out),
+        "--only-missing",
+        "--client-id",
+        "test",
+        "--client-secret",
+        "test",
+    ]
+    if include_raw:
+        args.append("--include-raw")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    rows = list(read_json_records(out))
+    assert rows[0] == legacy and rows[2] == legacy_raw
+    assert calls == ["Album", "EP"]
+    assert rows[1] == rows[3]
+    assert rows[1]["spotify"]["spotify_track_id"] == "Album"
+    assert rows[4]["spotify"]["spotify_track_id"] == "EP"
+    if include_raw:
+        assert rows[1]["spotify"]["raw"] == {"id": "Album"}
+    else:
+        assert "raw" not in rows[1]["spotify"]
+    assert "skipped_existing=2, lookups=2, cache_hits=1" in result.output
 
 
 def test_cli_enrich_spotify_reads_ndjson_and_writes_ndjson(monkeypatch, tmp_path: Path):
@@ -296,7 +336,9 @@ def test_cli_enrich_spotify_reads_ndjson_and_writes_ndjson(monkeypatch, tmp_path
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def build_track_enrichment(self, *, track_name: str, artist_name: str):
+        def build_track_enrichment(
+            self, *, track_name: str, artist_name: str, album_name=None
+        ):
             return SpotifyTrackEnrichment(
                 spotify_track_id="sid",
                 spotify_artist_id=None,
@@ -358,7 +400,9 @@ def test_cli_enrich_progress_on_prints_start_and_keeps_final_stats(
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def build_track_enrichment(self, *, track_name: str, artist_name: str):
+        def build_track_enrichment(
+            self, *, track_name: str, artist_name: str, album_name=None
+        ):
             return None
 
     monkeypatch.setenv("SPOTIFY_CLIENT_ID", "id")
@@ -410,7 +454,9 @@ def test_cli_enrich_spotify_can_include_raw(monkeypatch, tmp_path: Path):
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        def build_track_enrichment(self, *, track_name: str, artist_name: str):
+        def build_track_enrichment(
+            self, *, track_name: str, artist_name: str, album_name=None
+        ):
             return SpotifyTrackEnrichment(
                 spotify_track_id="sid",
                 spotify_artist_id=None,
