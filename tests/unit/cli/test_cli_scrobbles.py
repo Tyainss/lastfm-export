@@ -786,7 +786,7 @@ def test_resume_carries_published_warnings_across_failed_and_clean_runs(
 ):
     out = tmp_path / "history.ndjson"
     sidecar = Path(f"{out}.integrity.json")
-    out.write_text('{"timestamp_unix":1}\n')
+    out.write_text('{"artist_name":"A","track_name":"Old","timestamp_unix":1}\n')
     warning = _report("previous problem").to_record()
     sidecar.write_text(json.dumps({"status": "warnings", "windows": [warning]}))
     args = ("--resume", "auto", "--integrity-report", "always", "--from-unix", "2")
@@ -808,7 +808,7 @@ def test_resume_carries_published_warnings_across_failed_and_clean_runs(
 
 def test_invalid_report_preserves_output_and_evidence(monkeypatch, tmp_path):
     out = tmp_path / "history.ndjson"
-    out.write_text('{"timestamp_unix":1}\n')
+    out.write_text('{"artist_name":"A","track_name":"Old","timestamp_unix":1}\n')
     before = out.read_bytes()
     sidecar = Path(f"{out}.integrity.json")
     sidecar.write_text("{")
@@ -946,3 +946,36 @@ def test_auto_resume_recovers_same_second_arrival_alongside_new_history(
         result = runner.invoke(app, args)
         assert result.exit_code == 0, result.exception
         assert json.loads(out.read_text()) == [s.to_record() for s in events]
+
+
+@pytest.mark.parametrize("suffix", ["json", "csv", "ndjson"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"loved_at_unix": 1},
+        {"timestamp_unix": "invalid"},
+        {"timestamp_unix": 1, "artist_name": ""},
+    ],
+)
+def test_auto_resume_rejects_incompatible_rows(monkeypatch, tmp_path, suffix, bad):
+    from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
+
+    path = tmp_path / f"wrong.{suffix}"
+    row = {"artist_name": "A", "track_name": "T", **bad}
+    {"csv": csv_sink, "json": json_sink, "ndjson": ndjson_sink}[suffix](path)([row])
+    before = path.read_bytes()
+    result = _invoke(monkeypatch, path, _records(), [_report()], "--resume", "auto")
+    assert result.exit_code != 0
+    assert "Existing output" in str(result.exception)
+    assert path.read_bytes() == before
+    assert not Path(f"{path}.integrity.json").exists()
+
+
+def test_resume_preserves_empty_loved_tracks_csv(monkeypatch, tmp_path):
+    out = tmp_path / "loved.csv"
+    out.write_text("artist_name,track_name,loved_at_unix\n")
+    before = out.read_bytes()
+    result = _invoke(monkeypatch, out, _records(), [_report()], "--resume", "auto")
+    assert result.exit_code != 0
+    assert "scrobble CSV header" in str(result.exception)
+    assert out.read_bytes() == before

@@ -147,6 +147,7 @@ class HttpClient:
         response_error: Callable[[JsonResponse], HttpRequestError | None] | None = None,
         before_request: Callable[[], None] | None = None,
         secrets: tuple[str, ...] = (),
+        stop_on_long_retry_after: bool = False,
     ) -> JsonResponse:
         return self._request_response(
             "GET",
@@ -156,6 +157,7 @@ class HttpClient:
             response_error=response_error,
             before_request=before_request,
             secrets=secrets,
+            stop_on_long_retry_after=stop_on_long_retry_after,
         )
 
     def _request_response(
@@ -169,6 +171,7 @@ class HttpClient:
         response_error: Callable[[JsonResponse], HttpRequestError | None] | None = None,
         before_request: Callable[[], None] | None = None,
         secrets: tuple[str, ...] = (),
+        stop_on_long_retry_after: bool = False,
     ) -> JsonResponse:
         merged_headers = dict(self._base_headers)
         if headers:
@@ -247,6 +250,16 @@ class HttpClient:
                             payload=safe_payload,
                             attempts=attempt,
                             retryable=True,
+                        )
+                    if (
+                        status == 429
+                        and stop_on_long_retry_after
+                        and retry_after is not None
+                        and retry_after > self._retry.max_retry_after_secs
+                    ):
+                        error.retryable = False
+                        error.message = (
+                            f"{error.message}. Retry after {retry_after:g} seconds."
                         )
                 elif error is None and not 200 <= status <= 299:
                     error = HttpRequestError(

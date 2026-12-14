@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import time
@@ -13,7 +14,6 @@ from lastfm_export.cli._common import (
     ensure_overwrite_allowed,
     get_env_or_value,
     infer_format,
-    read_watermark,
 )
 from lastfm_export.cli.dates import resolve_time_window
 from lastfm_export.cli.progress import ProgressReporter
@@ -148,21 +148,39 @@ def export_cmd(
     watermark = None
     merge_existing = out.exists() and not overwrite
     existing = None
-    if dated_only and merge_existing:
+    if merge_existing and (dated_only or resume.lower() == "auto"):
         existing = _read_existing_records(out, fmt)
-        try:
-            timestamps = [int(record["timestamp_unix"]) for record in existing]
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ConfigError("Existing output contains an invalid timestamp.") from exc
-        if any(timestamp < _DATED_HISTORY_START for timestamp in timestamps):
-            raise ConfigError(
-                "Existing output contains pre-2002 records. Choose a new output file "
-                "or use --overwrite to replace it with a dated-only export."
-            )
-        if resume.lower() == "auto":
-            watermark = max(timestamps, default=None)
-    elif resume.lower() == "auto" and merge_existing:
-        watermark = read_watermark(out, fmt)
+        if fmt == "csv" and not existing:
+            with out.open(encoding="utf-8", newline="") as stream:
+                header = next(csv.reader(stream), [])
+            if header and not {"artist_name", "track_name", "timestamp_unix"}.issubset(
+                header
+            ):
+                raise ConfigError("Existing output has no scrobble CSV header.")
+        for record in existing:
+            ts = record.get("timestamp_unix") if isinstance(record, dict) else None
+            if type(ts) is not int and not (
+                isinstance(ts, str) and ts.removeprefix("-").isdecimal()
+            ):
+                raise ConfigError(
+                    "Existing output contains a missing or invalid timestamp_unix."
+                )
+            timestamp = int(ts)
+            if dated_only and timestamp < _DATED_HISTORY_START:
+                raise ConfigError(
+                    "Existing output contains pre-2002 records. Choose a new output file "
+                    "or use --overwrite to replace it with a dated-only export."
+                )
+            if resume.lower() == "auto":
+                if any(
+                    not isinstance(record.get(key), str) or not record[key].strip()
+                    for key in ("artist_name", "track_name")
+                ):
+                    raise ConfigError(
+                        "Existing output contains a missing or invalid artist_name or track_name."
+                    )
+                if watermark is None or timestamp > watermark:
+                    watermark = timestamp
 
     window = resolve_time_window(
         from_unix=from_unix,
@@ -301,8 +319,6 @@ def export_cmd(
                 )
                 reports.append(boundary.report)
                 if boundary.report.ok:
-                    if existing is None:
-                        existing = _read_existing_records(out, fmt)
                     try:
                         scrobbles.extend(_boundary_additions(existing, boundary))
                     except (KeyError, TypeError, ValueError):

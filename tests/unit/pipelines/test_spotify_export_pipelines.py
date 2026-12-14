@@ -23,6 +23,7 @@ class _FakeSpotifyClient:
         *,
         track_name: str,
         artist_name: str,
+        album_name: str | None = None,
     ) -> Optional[SpotifyTrackEnrichment]:
         self.calls.append((artist_name, track_name))
         return self._responses.get((artist_name, track_name))
@@ -160,3 +161,29 @@ def test_enrich_scrobbles_normalizes_cache_keys():
     assert spotify.calls == [("  ARTIST  ", "Track")]
     assert out[0].spotify is enrichment
     assert out[1].spotify is enrichment
+
+
+def test_spotify_cache_separates_releases_and_missing_albums():
+    calls = []
+
+    class Client:
+        def build_track_enrichment(self, *, artist_name, track_name, album_name):
+            calls.append(album_name)
+            if album_name is None:
+                return None
+            return SpotifyTrackEnrichment(album_name, None, None, None)
+
+    rows = [
+        Scrobble("Artist", "Track", album, i)
+        for i, album in enumerate([None, "EP", "Album", " ep ", "", "ALBUM"])
+    ]
+    results = list(enrich_scrobbles_with_spotify(spotify=Client(), scrobbles=rows))
+    assert calls == [None, "EP", "Album"]
+    assert [r.spotify.spotify_track_id if r.spotify else None for r in results] == [
+        None,
+        "EP",
+        "Album",
+        "EP",
+        None,
+        "Album",
+    ]

@@ -10,8 +10,9 @@ import typer
 
 from lastfm_export.clients.spotify import SpotifyClient
 from lastfm_export.cli.progress import ProgressReporter
-from lastfm_export.errors import ConfigError
+from lastfm_export.errors import ConfigError, HttpRequestError
 from lastfm_export.cli._common import (
+    _write_records_transactionally,
     ensure_overwrite_allowed,
     get_env_or_value,
     infer_format,
@@ -21,16 +22,13 @@ from lastfm_export.io.readers import (
     read_json_records,
     read_ndjson_records,
 )
-from lastfm_export.io.sinks import csv_sink, json_sink, ndjson_sink
+from lastfm_export.io.sinks import ndjson_sink
 from lastfm_export.models import Scrobble, SpotifyTrackEnrichment
+from lastfm_export.pipelines.spotify_enrich import _spotify_key
 
 enrich_app = typer.Typer(no_args_is_help=True)
 
 Record = Dict[str, Any]
-
-
-def _norm_key(value: str) -> str:
-    return " ".join(value.split()).strip().lower()
 
 
 def _record_to_scrobble(rec: Record) -> Scrobble:
@@ -51,25 +49,6 @@ def _record_to_scrobble(rec: Record) -> Scrobble:
         album_name=rec.get("album_name"),
         timestamp_unix=int(ts),
         mbid=rec.get("mbid"),
-        raw=raw if isinstance(raw, dict) else None,
-    )
-
-
-def _spotify_from_record(value: Any) -> Optional[SpotifyTrackEnrichment]:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        return None
-    track_id = value.get("spotify_track_id")
-    if not track_id:
-        return None
-    raw = value.get("raw")
-    return SpotifyTrackEnrichment(
-        spotify_track_id=str(track_id),
-        spotify_artist_id=value.get("spotify_artist_id"),
-        spotify_album_id=value.get("spotify_album_id"),
-        spotify_track_url=value.get("spotify_track_url"),
-        popularity=value.get("popularity"),
         raw=raw if isinstance(raw, dict) else None,
     )
 
@@ -100,26 +79,25 @@ def _read_csv_scrobbles(path: Path) -> Iterator[Record]:
         yield record
 
 
-def _resolve_sink(
-    out: Path, fmt: str, *, overwrite: bool
-) -> Callable[[Iterable[Record]], None]:
-    if fmt == "ndjson":
-        return ndjson_sink(out, overwrite=overwrite)
-    if fmt == "json":
-        return json_sink(out, overwrite=overwrite)
-    if fmt == "csv":
-        return csv_sink(out, overwrite=overwrite)
-    raise ConfigError(f"Unsupported output format: {fmt}")
-
-
 def _write_enriched_records(
     out: Path, fmt: str, records: Iterable[Record], *, overwrite: bool
 ) -> None:
+    if fmt not in {"csv", "json", "ndjson"}:
+        raise ConfigError(f"Unsupported output format: {fmt}")
+    if fmt != "ndjson":
+        # CSV needs the union of columns, including optional fields in later rows.
+        _write_records_transactionally(out=out, fmt=fmt, records=list(records))
+        return
     temporary = out.with_name(f".{out.name}.{uuid4().hex}.tmp")
     try:
-        if fmt == "ndjson" and out.exists() and not overwrite:
+        if out.exists() and not overwrite:
             shutil.copyfile(out, temporary)
-        _resolve_sink(temporary, fmt, overwrite=overwrite)(records)
+            with temporary.open("rb+") as stream:
+                if stream.seek(0, os.SEEK_END):
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
+        ndjson_sink(temporary)(records)
         os.replace(temporary, out)
     finally:
         temporary.unlink(missing_ok=True)
@@ -154,25 +132,26 @@ def _iter_enriched_records(
     stats: SpotifyEnrichStats,
     on_record: Optional[Callable[[SpotifyEnrichStats], None]] = None,
 ) -> Iterator[Record]:
-    cache: Dict[Tuple[str, str], Optional[SpotifyTrackEnrichment]] = {}
+    cache: Dict[Tuple[str, str, str], Optional[SpotifyTrackEnrichment]] = {}
 
     for rec in records:
         stats.records_total += 1
 
         sc = _record_to_scrobble(rec)
-        key = (_norm_key(sc.artist_name), _norm_key(sc.track_name))
+        existing = rec.get("spotify")
+        if (
+            only_missing
+            and isinstance(existing, dict)
+            and existing.get("spotify_track_id")
+        ):
+            # Earlier matches may have used different rules. Only cache fresh lookups.
+            stats.records_skipped_existing += 1
+            if on_record is not None:
+                on_record(stats)
+            yield rec
+            continue
 
-        if only_missing:
-            existing = _spotify_from_record(rec.get("spotify"))
-            if existing is not None:
-                stats.records_skipped_existing += 1
-                if dedupe:
-                    cache[key] = existing
-                if on_record is not None:
-                    on_record(stats)
-                yield rec
-                continue
-
+        key = _spotify_key(sc)
         if dedupe and key in cache:
             stats.cache_hits += 1
             enrichment = cache[key]
@@ -181,6 +160,7 @@ def _iter_enriched_records(
             enrichment = spotify.build_track_enrichment(
                 track_name=sc.track_name,
                 artist_name=sc.artist_name,
+                album_name=sc.album_name,
             )
             if enrichment is None:
                 stats.spotify_misses += 1
@@ -212,10 +192,14 @@ def enrich_spotify_cmd(
     ),
     overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite output file."),
     dedupe: bool = typer.Option(
-        True, "--dedupe/--no-dedupe", help="Cache lookups by (artist, track)."
+        True,
+        "--dedupe/--no-dedupe",
+        help="Cache new lookups by artist, track and album.",
     ),
     only_missing: bool = typer.Option(
-        False, "--only-missing", help="Skip records that already have spotify data."
+        False,
+        "--only-missing",
+        help="Keep existing Spotify matches without reusing them for other records.",
     ),
     include_raw: bool = typer.Option(
         False,
@@ -277,6 +261,9 @@ def enrich_spotify_cmd(
     )
     try:
         _write_enriched_records(out, out_fmt, out_records, overwrite=overwrite)
+    except HttpRequestError as exc:
+        typer.echo(f"Spotify enrichment failed: {exc}", err=True)
+        raise typer.Exit(1) from None
     finally:
         progress_reporter.close()
     typer.echo(f"Wrote enriched scrobbles to {out}")

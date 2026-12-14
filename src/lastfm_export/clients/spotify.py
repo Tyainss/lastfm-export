@@ -1,15 +1,70 @@
 import base64
 import logging
+import re
 import time
 from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple
 
 import requests
 
-from lastfm_export.clients.http import HttpClient, RetryConfig
+from lastfm_export.clients.http import HttpClient, JsonResponse, RetryConfig
+from lastfm_export.errors import HttpRequestError, RateLimitError
 from lastfm_export.models import SpotifyTrackEnrichment
 
 logger = logging.getLogger(__name__)
+
+
+def _spotify_api_error(response: JsonResponse) -> RateLimitError | None:
+    if response.status_code == 429 and isinstance(response.payload, dict):
+        error = response.payload.get("error")
+        if isinstance(error, dict) and error.get("reason") == "QUOTA_EXCEEDED":
+            return RateLimitError(
+                "GET", "", message="Spotify quota exceeded (429)", retryable=False
+            )
+    return None
+
+
+def _normalize(value: str) -> str:
+    return " ".join(value.split()).casefold().replace("\u2019", "'")
+
+
+def _without_feature(title: str) -> str:
+    # Remove only a trailing credit. Keep version labels like (Live) or - Remix.
+    return re.sub(
+        r"\s+(?:\((?:feat|ft)\. [^()]+\)|\[(?:feat|ft)\. [^\[\]]+\])$", "", title
+    )
+
+
+def _select_track(
+    items: list[dict[str, Any]], artist: str, title: str, album: str
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    album = _without_feature(album)
+    # A single's release name may explicitly identify an edit omitted from
+    # the scrobbled title. Never substitute the album cut in that case.
+    if album in {f"{title} (radio edit)", f"{title} - radio edit"}:
+        title = album
+    best = None
+    best_rank = None
+    for item in items:
+        credit = next(
+            (a for a in item["artists"] if _normalize(a["name"]) == artist), None
+        )
+        if credit is None:
+            continue
+        name = _normalize(item["name"])
+        release = _normalize(item.get("album", {}).get("name", ""))
+        same_album = bool(album) and _without_feature(release) == album
+        if (
+            name != title
+            and _without_feature(name) != title
+            and name != _without_feature(title)
+        ):
+            continue
+        rank = (same_album, name == title)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best = item, credit
+    return best
 
 
 class SpotifyClient:
@@ -51,44 +106,85 @@ class SpotifyClient:
     def search_track_first(
         self, *, track_name: str, artist_name: str
     ) -> Optional[Dict[str, Any]]:
+        """Return the first search result in Spotify order without matching it."""
+        items = self._search_tracks(track_name, artist_name, limit=1)
+        return items[0] if items else None
+
+    def _search_tracks(
+        self, track_name: str, artist_name: str, *, limit: int
+    ) -> list[dict[str, Any]]:
         token = self._ensure_token()
 
         q = f'track:"{track_name}" artist:"{self._clean_artist_name(artist_name)}"'
-        params = {"q": q, "type": "track", "limit": 1}
+        params = {"q": q, "type": "track", "limit": limit}
 
         headers = {"Authorization": f"Bearer {token}"}
-        payload = self.http.get_json(
-            f"{self.base_url}/search", params=params, headers=headers
-        )
+        payload = self.http.get_response(
+            f"{self.base_url}/search",
+            params=params,
+            headers=headers,
+            response_error=_spotify_api_error,
+            stop_on_long_retry_after=True,
+        ).payload
 
-        tracks = payload.get("tracks", {})
-        items = tracks.get("items", [])
-        if not isinstance(items, list) or not items:
-            return None
-        first = items[0]
-        if not isinstance(first, dict):
-            return None
-        return first
+        tracks = payload.get("tracks") if isinstance(payload, dict) else None
+        items = tracks.get("items") if isinstance(tracks, dict) else None
+        if not isinstance(items, list) or any(
+            not isinstance(item, dict) for item in items
+        ):
+            raise HttpRequestError(
+                "GET",
+                f"{self.base_url}/search",
+                message="Malformed Spotify search results",
+            )
+        return items
 
     def build_track_enrichment(
         self,
         *,
         track_name: str,
         artist_name: str,
+        album_name: str | None = None,
     ) -> Optional[SpotifyTrackEnrichment]:
-        item = self.search_track_first(track_name=track_name, artist_name=artist_name)
-        if item is None:
-            return None
+        """Match credited artist and title, preferring the supplied release.
 
-        track_id = item.get("id")
-        if not track_id:
+        Search once and retain Spotify order among equally good candidates.
+        An unmatched recording returns None.
+        """
+        items = self._search_tracks(track_name, artist_name, limit=5)
+        for item in items:
+            artists = item.get("artists")
+            album = item.get("album", {})
+            if (
+                not isinstance(item.get("id"), str)
+                or not item["id"].strip()
+                or not isinstance(item.get("name"), str)
+                or not item["name"].strip()
+                or not isinstance(artists, list)
+                or not artists
+                or any(
+                    not isinstance(a, dict)
+                    or not isinstance(a.get("name"), str)
+                    or not a["name"].strip()
+                    for a in artists
+                )
+                or not isinstance(album, dict)
+                or not isinstance(album.get("name", ""), str)
+            ):
+                raise HttpRequestError(
+                    "GET", f"{self.base_url}/search", message="Malformed Spotify track"
+                )
+        selected = _select_track(
+            items,
+            _normalize(self._clean_artist_name(artist_name)),
+            _normalize(track_name),
+            _normalize(album_name or ""),
+        )
+        if selected is None:
             return None
-
-        artist_id = None
-        artists = item.get("artists")
-        if isinstance(artists, list) and artists:
-            if isinstance(artists[0], dict):
-                artist_id = artists[0].get("id") or None
+        item, credit = selected
+        track_id = item["id"]
+        artist_id = credit.get("id")
 
         album_id = None
         album = item.get("album")
@@ -155,8 +251,6 @@ class SpotifyClient:
 
     @staticmethod
     def _clean_artist_name(artist_name: str) -> str:
-        import re
-
         patterns = [
             r"\sfeat\.",
             r"\sFeat\.",
