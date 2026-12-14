@@ -158,6 +158,22 @@ class EnrichedScrobble:
         return base
 
 
+def _validate_name(value: str, field: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a nonblank string")
+
+
+def _validate_mbid(value: str | None, field: str, entity: str) -> None:
+    if value is None:
+        return
+    try:
+        valid = isinstance(value, str) and str(UUID(value)) == value.lower()
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(f"{field} must be {entity} UUID string")
+
+
 @dataclass(frozen=True, slots=True)
 class ArtistInput:
     """Caller-supplied name and optional artist MBID; no identity inference."""
@@ -166,30 +182,60 @@ class ArtistInput:
     mbid: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.artist_name, str) or not self.artist_name.strip():
-            raise ValueError("artist_name must be a nonblank string")
-        if self.mbid is not None:
-            if not isinstance(self.mbid, str):
-                raise ValueError("mbid must be an artist UUID string")
-            try:
-                valid = str(UUID(self.mbid)) == self.mbid.lower()
-            except ValueError:
-                valid = False
-            if not valid:
-                raise ValueError("mbid must be an artist UUID string")
+        _validate_name(self.artist_name, "artist_name")
+        _validate_mbid(self.mbid, "mbid", "an artist")
 
     def to_record(self) -> dict[str, Any]:
         return {"artist_name": self.artist_name, "mbid": self.mbid}
 
 
 @dataclass(frozen=True, slots=True)
-class ArtistMetadataResponse:
-    """Provider outcome without an assertion about artist identity or tag quality."""
+class TrackInput:
+    """A track lookup. Supply a track MBID only when its identity is known."""
+
+    artist_name: str
+    track_name: str
+    track_mbid: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_name(self.artist_name, "artist_name")
+        _validate_name(self.track_name, "track_name")
+        _validate_mbid(self.track_mbid, "track_mbid", "a track")
+
+    def to_record(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class AlbumInput:
+    """An album lookup. Never supply the track or artist MBID as album_mbid."""
+
+    artist_name: str
+    album_name: str
+    album_mbid: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_name(self.artist_name, "artist_name")
+        _validate_name(self.album_name, "album_name")
+        _validate_mbid(self.album_mbid, "album_mbid", "an album")
+
+    def to_record(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataResponse:
+    """Provider outcome with the original payload, without asserting identity."""
 
     status: str
     raw_response: Any
     http_status: int
     wire_attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class ArtistMetadataResponse(MetadataResponse):
+    """Provider outcome without an assertion about artist identity or tag quality."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +260,40 @@ class ArtistMetadataResult:
 
     def to_record(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# Keep ArtistMetadataResult's positional constructor and serialized fields intact.
+@dataclass(frozen=True, slots=True)
+class _MusicMetadataResult:
+    schema_version: int
+    collection_id: str
+    request_id: str
+    attempt: int
+    provider: str
+    endpoint: str
+    base_url: str
+    request_params: dict[str, Any]
+    started_at: str
+    collected_at: str
+    status: str
+    http_status: int | None
+    provider_code: int | None
+    wire_attempts: int
+    raw_response: Any
+    error: dict[str, Any] | None
+
+    def to_record(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackMetadataResult(_MusicMetadataResult):
+    input_track: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class AlbumMetadataResult(_MusicMetadataResult):
+    input_album: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)

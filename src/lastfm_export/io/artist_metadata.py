@@ -7,7 +7,18 @@ from typing import Any
 from uuid import uuid4
 
 from lastfm_export.errors import CollectionError
-from lastfm_export.models import ArtistMetadataResult
+from lastfm_export.models import (
+    AlbumMetadataResult,
+    ArtistMetadataResult,
+    TrackMetadataResult,
+)
+
+MetadataResult = ArtistMetadataResult | TrackMetadataResult | AlbumMetadataResult
+RESULT_TYPES = {
+    "artist": ArtistMetadataResult,
+    "track": TrackMetadataResult,
+    "album": AlbumMetadataResult,
+}
 
 SCHEMA_VERSION = 1
 OUTCOMES = {"success", "empty", "not_found", "failed"}
@@ -67,6 +78,10 @@ def load_manifest(path: Path) -> dict[str, Any]:
             or not manifest["collection_id"]
         ):
             raise ValueError("missing collection identity")
+        # Original artist snapshots predate the entity setting.
+        entity = plan["settings"].get("entity", "artist")
+        if entity not in RESULT_TYPES:
+            raise ValueError("invalid entity")
         requests = plan["requests"]
         if not requests or len({item["request_id"] for item in requests}) != len(
             requests
@@ -79,25 +94,27 @@ def load_manifest(path: Path) -> dict[str, Any]:
             raise ValueError("invalid input mapping")
         known = {item["request_id"]: item["request"] for item in requests}
         mapped = set()
-        for artist, ids in zip(plan["inputs"], plan["input_requests"]):
+        for source, ids in zip(plan["inputs"], plan["input_requests"]):
             for identity in ids:
-                if known[identity]["input_artist"] != artist:
+                if known[identity][f"input_{entity}"] != source:
                     raise ValueError("input mapping differs from request")
                 mapped.add(identity)
         if mapped != set(known):
             raise ValueError("unmapped request")
         return manifest
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise CollectionError(f"Invalid metadata manifest: {exc}") from None
 
 
 def _load_results(
     path: Path, manifest: dict[str, Any], *, recover_tail: bool = False
-) -> dict[str, ArtistMetadataResult]:
+) -> dict[str, MetadataResult]:
     planned = {
         item["request_id"]: item["request"] for item in manifest["plan"]["requests"]
     }
-    latest: dict[str, ArtistMetadataResult] = {}
+    entity = manifest["plan"]["settings"].get("entity", "artist")
+    result_type = RESULT_TYPES[entity]
+    latest: dict[str, MetadataResult] = {}
     results_path = path / "results.ndjson"
     digest = hashlib.sha256()
     offset = 0
@@ -124,7 +141,7 @@ def _load_results(
                     os.fsync(log.fileno())
                 break
             try:
-                result = ArtistMetadataResult(**json.loads(line))
+                result = result_type(**json.loads(line))
                 request = planned[result.request_id]
                 if (
                     result.schema_version != SCHEMA_VERSION
@@ -136,7 +153,7 @@ def _load_results(
                 if any(
                     getattr(result, field) != request[field]
                     for field in (
-                        "input_artist",
+                        f"input_{entity}",
                         "provider",
                         "endpoint",
                         "base_url",
@@ -176,7 +193,7 @@ def _load_results(
 
 def read_collection(
     path: Path,
-) -> tuple[dict[str, Any], dict[str, ArtistMetadataResult]]:
+) -> tuple[dict[str, Any], dict[str, MetadataResult]]:
     """Validate and inspect a collection without changing it."""
     path = Path(path)
     manifest = load_manifest(path)
@@ -201,7 +218,7 @@ class CollectionStore:
         self.metadata = metadata
         self.recover_tail = recover_tail
         self.manifest: dict[str, Any] = {}
-        self.latest: dict[str, ArtistMetadataResult] = {}
+        self.latest: dict[str, MetadataResult] = {}
         self._locked = False
 
     def __enter__(self) -> "CollectionStore":
@@ -253,7 +270,7 @@ class CollectionStore:
             self._release()
             raise
 
-    def append(self, result: ArtistMetadataResult) -> None:
+    def append(self, result: MetadataResult) -> None:
         with (self.path / "results.ndjson").open("ab") as stream:
             stream.write(json_bytes(result.to_record()) + b"\n")
             stream.flush()
