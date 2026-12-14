@@ -10,7 +10,7 @@ import typer
 
 from lastfm_export.clients.spotify import SpotifyClient
 from lastfm_export.cli.progress import ProgressReporter
-from lastfm_export.errors import ConfigError
+from lastfm_export.errors import ConfigError, HttpRequestError
 from lastfm_export.cli._common import (
     _write_records_transactionally,
     ensure_overwrite_allowed,
@@ -259,6 +259,9 @@ def enrich_spotify_cmd(
     )
     try:
         _write_enriched_records(out, out_fmt, out_records, overwrite=overwrite)
+    except HttpRequestError as exc:
+        typer.echo(f"Spotify enrichment failed: {exc}", err=True)
+        raise typer.Exit(1) from None
     finally:
         progress_reporter.close()
     typer.echo(f"Wrote enriched scrobbles to {out}")

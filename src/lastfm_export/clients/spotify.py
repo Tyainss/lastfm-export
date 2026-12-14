@@ -7,11 +7,21 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 
-from lastfm_export.clients.http import HttpClient, RetryConfig
-from lastfm_export.errors import HttpRequestError
+from lastfm_export.clients.http import HttpClient, JsonResponse, RetryConfig
+from lastfm_export.errors import HttpRequestError, RateLimitError
 from lastfm_export.models import SpotifyTrackEnrichment
 
 logger = logging.getLogger(__name__)
+
+
+def _spotify_api_error(response: JsonResponse) -> RateLimitError | None:
+    if response.status_code == 429 and isinstance(response.payload, dict):
+        error = response.payload.get("error")
+        if isinstance(error, dict) and error.get("reason") == "QUOTA_EXCEEDED":
+            return RateLimitError(
+                "GET", "", message="Spotify quota exceeded (429)", retryable=False
+            )
+    return None
 
 
 def _normalize(value: str) -> str:
@@ -109,9 +119,13 @@ class SpotifyClient:
         params = {"q": q, "type": "track", "limit": limit}
 
         headers = {"Authorization": f"Bearer {token}"}
-        payload = self.http.get_json(
-            f"{self.base_url}/search", params=params, headers=headers
-        )
+        payload = self.http.get_response(
+            f"{self.base_url}/search",
+            params=params,
+            headers=headers,
+            response_error=_spotify_api_error,
+            stop_on_long_retry_after=True,
+        ).payload
 
         tracks = payload.get("tracks") if isinstance(payload, dict) else None
         items = tracks.get("items") if isinstance(tracks, dict) else None

@@ -1,10 +1,11 @@
 from typing import Any, Dict, List
 
-
 import pytest
+import responses
 
+from lastfm_export.clients.http import JsonResponse
 from lastfm_export.clients.spotify import SpotifyClient
-from lastfm_export.errors import HttpRequestError
+from lastfm_export.errors import HttpRequestError, RateLimitError
 from lastfm_export.models import SpotifyTrackEnrichment
 
 
@@ -26,11 +27,13 @@ class _FakeHttp:
         self._responses = responses
         self.calls: List[Dict[str, Any]] = []
 
-    def get_json(self, url: str, *, params=None, headers=None) -> Dict[str, Any]:
+    def get_response(
+        self, url: str, *, params=None, headers=None, **kwargs
+    ) -> JsonResponse:
         self.calls.append({"url": url, "params": params, "headers": headers})
         if not self._responses:
             raise AssertionError("No more fake responses configured")
-        return self._responses.pop(0)
+        return JsonResponse(self._responses.pop(0), 200, 1)
 
 
 def test_search_track_first_sets_bearer_header(monkeypatch):
@@ -274,3 +277,61 @@ def test_missing_requested_radio_edit_does_not_fall_back_to_album_cut():
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "reason,wait,message",
+    [
+        ("QUOTA_EXCEEDED", "86400", "quota exceeded"),
+        ("QUOTA_EXCEEDED", "3", "quota exceeded"),
+        ("QUOTA_EXCEEDED", None, "quota exceeded"),
+        (None, "3600", "Retry after 3600 seconds"),
+    ],
+)
+@responses.activate
+def test_spotify_stops_on_quota_or_excessive_wait(monkeypatch, reason, wait, message):
+    client = SpotifyClient(client_id="id", client_secret="sec", user_agent="ua")
+    monkeypatch.setattr(client, "_ensure_token", lambda: "secret-token")
+    monkeypatch.setattr("time.sleep", lambda delay: pytest.fail("unexpected retry"))
+    error = {"status": 429, "message": "Too many requests"}
+    if reason:
+        error["reason"] = reason
+    responses.get(
+        client.base_url + "/search",
+        status=429,
+        json={"error": error},
+        headers={"Retry-After": wait} if wait else {},
+    )
+    with pytest.raises(RateLimitError, match=message) as exc:
+        client.build_track_enrichment(track_name="Song", artist_name="Artist")
+    assert len(responses.calls) == exc.value.attempts == 1
+    assert not exc.value.retryable
+    assert exc.value.status_code == 429
+    assert "secret-token" not in str(exc.value)
+
+
+@responses.activate
+def test_spotify_retries_at_allowed_delay(monkeypatch):
+    client = SpotifyClient(
+        client_id="id", client_secret="sec", user_agent="ua", max_retry_after_secs=3
+    )
+    monkeypatch.setattr(client, "_ensure_token", lambda: "token")
+    delays = []
+    monkeypatch.setattr("time.sleep", delays.append)
+    responses.get(
+        client.base_url + "/search",
+        status=429,
+        body="Rate limited",
+        headers={"Retry-After": "3"},
+    )
+    responses.get(
+        client.base_url + "/search", json={"tracks": {"items": [_track("Song")]}}
+    )
+    assert (
+        client.build_track_enrichment(
+            track_name="Song", artist_name="Artist"
+        ).spotify_track_id
+        == "Album"
+    )
+    assert delays == [3]
+    assert len(responses.calls) == 2

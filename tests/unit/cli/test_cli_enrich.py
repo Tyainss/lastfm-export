@@ -6,6 +6,7 @@ from typer.testing import CliRunner
 
 from lastfm_export.cli.app import app
 from lastfm_export.cli.commands_enrich import _record_to_scrobble
+from lastfm_export.errors import RateLimitError
 from lastfm_export.models import SpotifyTrackEnrichment
 from lastfm_export.io.readers import (
     read_csv_records,
@@ -532,3 +533,38 @@ def test_enrichment_preserves_late_fields_and_ndjson_separator(tmp_path, fmt):
         assert first["raw"] == first["extra"] == ""
         assert json.loads(last["raw"]) == later["raw"]
         assert last["extra"] == "keep"
+
+
+def test_spotify_quota_preserves_in_place_file(monkeypatch, tmp_path):
+    path = tmp_path / "history.ndjson"
+    ndjson_sink(path)([dict(artist_name="A", track_name="Song", timestamp_unix=1)])
+    before = path.read_bytes()
+
+    def fail(*args, **kwargs):
+        raise RateLimitError(
+            "GET", "https://api.spotify.com/v1/search", 429, "Spotify quota exceeded"
+        )
+
+    monkeypatch.setattr(
+        "lastfm_export.clients.spotify.SpotifyClient.build_track_enrichment", fail
+    )
+    result = runner.invoke(
+        app,
+        [
+            "enrich",
+            "spotify",
+            "--in",
+            str(path),
+            "--out",
+            str(path),
+            "--overwrite",
+            "--client-id",
+            "test",
+            "--client-secret",
+            "test",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Spotify quota exceeded" in result.output
+    assert path.read_bytes() == before
+    assert not list(tmp_path.glob(".*.tmp"))
