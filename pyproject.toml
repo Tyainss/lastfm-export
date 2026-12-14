@@ -44,5 +44,17 @@ dev = [
 [project.scripts]
 lastfm-export = "lastfm_export.cli.app:app"
 
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/lastfm_export/**/*.py",
+    "/tests/**/*.py",
+    "/pyproject.toml",
+    "/uv.lock",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/lastfm_export"]
