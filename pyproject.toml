@@ -5,12 +5,22 @@ build-backend = "hatchling.build"
 [project]
 name = "lastfm-export"
 version = "0.7.0"
-description = "Export your Last.fm listening history and optionally enrich it with Spotify metadata."
+description = "Python package and CLI for exporting Last.fm listening history, statistics and music metadata."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["lastfm", "spotify", "export", "scrobbles", "cli"]
+keywords = [
+    "lastfm",
+    "scrobbles",
+    "scrobbling",
+    "music",
+    "music-metadata",
+    "data-export",
+    "spotify",
+    "musicbrainz",
+    "cli",
+]
 classifiers = [
     "Environment :: Console",
     "Development Status :: 4 - Beta",
@@ -29,6 +39,8 @@ dependencies = [
 
 [project.urls]
 Repository = "https://github.com/Tyainss/lastfm-export"
+Issues = "https://github.com/Tyainss/lastfm-export/issues"
+Changelog = "https://github.com/Tyainss/lastfm-export/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dotenv = ["python-dotenv>=1.2.1"]

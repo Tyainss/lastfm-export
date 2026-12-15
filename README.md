@@ -1,5 +1,9 @@
 # lastfm-export
 
+[![PyPI](https://img.shields.io/pypi/v/lastfm-export)](https://pypi.org/project/lastfm-export/)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2FTyainss%2Flastfm-export%2Fmain%2Fpyproject.toml)](https://pypi.org/project/lastfm-export/)
+[![CI](https://github.com/Tyainss/lastfm-export/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Tyainss/lastfm-export/actions/workflows/ci.yml)
+
 Export your **Last.fm** listening history and collect music information for your own analysis.
 
 - Save your scrobbles (and more) as CSV, JSON or NDJSON.
@@ -156,7 +160,7 @@ Spotify matches are best guesses. Use `--only-missing` to keep existing matches 
 
 ## Use from Python
 
-If you're using Python 3.10 or later, add the package to your project:
+Add the package to your project:
 
 ```bash
 uv add lastfm-export
