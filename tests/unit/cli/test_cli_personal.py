@@ -211,3 +211,49 @@ def test_ranking_warn_still_rejects_incomplete_response(tmp_path):
     result = run("top-artists", out, "--integrity-policy", "warn")
     assert result.exit_code == 1
     assert not out.exists()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+@responses.activate
+def test_ranking_snapshot_only_publishes_validated_recovery(tmp_path, valid):
+    out = tmp_path / "artists.json"
+    out.write_text("original")
+    for page, size, names in [
+        (1, 4, "ABCD"),
+        (2, 4, "EFKL"),
+        (3, 4, "IJKL"),
+        (2, 6, "GHIJKL" if valid else "GHXJKL"),
+    ]:
+        rows = [
+            {
+                "name": name,
+                "playcount": "2" if rank <= 6 else "1",
+                "@attr": {"rank": str(rank)},
+            }
+            for rank, name in enumerate(names, (page - 1) * size + 1)
+        ]
+        responses.get(
+            URL,
+            json={
+                "topartists": {
+                    "artist": rows,
+                    "@attr": {
+                        "page": page,
+                        "perPage": size,
+                        "total": 12,
+                        "totalPages": 12 // size,
+                    },
+                }
+            },
+        )
+    result = run("top-artists", out, "--page-size", "4", "--overwrite", "--include-raw")
+    assert len(responses.calls) == 4
+    if valid:
+        assert result.exit_code == 0
+        assert "Replaced ranks 7 to 8" in result.stderr
+        assert [r["raw"]["name"] for r in read_json_records(out)] == list(
+            "ABCDEFGHIJKL"
+        )
+    else:
+        assert result.exit_code == 1
+        assert out.read_text() == "original"

@@ -9,7 +9,7 @@ from lastfm_export.cli._common import (
     get_env_or_value,
     infer_format,
 )
-from lastfm_export.clients.lastfm import LastFMClient, TOP_PERIODS
+from lastfm_export.clients.lastfm import LastFMClient, Ranking, TOP_PERIODS
 from lastfm_export.errors import ConfigError, HttpRequestError
 from lastfm_export.integrity import RankingPolicy
 from lastfm_export.models import LovedTrack, UserTopArtist, UserTopTrack, UserTopAlbum
@@ -17,7 +17,6 @@ from lastfm_export.models import LovedTrack, UserTopArtist, UserTopTrack, UserTo
 loved_tracks_app = typer.Typer(no_args_is_help=True)
 profile_app = typer.Typer(no_args_is_help=True)
 
-Ranking = Literal["top_artists", "top_tracks", "top_albums"]
 Period = Annotated[
     str,
     typer.Option(help="Last.fm ranking period. Choose from " + ", ".join(TOP_PERIODS)),
@@ -105,7 +104,11 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
 
     @app.command(
         "export",
-        help=f"Save Last.fm's {kind.replace('_', ' ')}. Rankings can change between requests.",
+        help=(
+            f"Save Last.fm's {kind.replace('_', ' ')}. Rankings can change between requests. "
+            "For a full ranking, up to two extra requests may resolve repeated entries "
+            "where a group with equal playcounts crosses a page boundary."
+        ),
     )
     def export_ranking(
         out: Output,
@@ -192,12 +195,13 @@ def _export(
                         f"Invalid --period. Choose from {', '.join(TOP_PERIODS)}"
                     )
                 context = {"period": period}
-                model, collect = {
-                    "top_artists": (UserTopArtist, client.iter_user_top_artists),
-                    "top_tracks": (UserTopTrack, client.iter_user_top_tracks),
-                    "top_albums": (UserTopAlbum, client.iter_user_top_albums),
+                model = {
+                    "top_artists": UserTopArtist,
+                    "top_tracks": UserTopTrack,
+                    "top_albums": UserTopAlbum,
                 }[kind]
-                rows = collect(
+                rows = client.collect_user_ranking(
+                    kind,
                     period=period,
                     page_size=page_size,
                     limit=limit,

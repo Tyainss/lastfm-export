@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- Top artist, track and album exports now stop on inconsistent ranks, increasing playcounts or matching entries repeated across pages. Use `--integrity-policy warn` or `integrity_policy="warn"` in Python to keep all requested rows with a warning. Ambiguous repeats always warn. These checks cannot guarantee a complete ranking.
+- Top artist, track and album exports now stop on inconsistent ranks, increasing playcounts or unresolved repeats across pages. Use `--integrity-policy warn` or `integrity_policy="warn"` in Python to keep the original rows with a warning. Ambiguous repeats always warn.
+- For full rankings, the CLI and `LastFMClient.collect_user_ranking()` can use up to two extra requests to recover entries when a tie crosses a page boundary. Streaming iterators only detect problems. These checks cannot guarantee completeness.
 
 ## [0.7.0] - 2026-12-14
 
