@@ -23,10 +23,10 @@ def records(operation, **kwargs):
     return getattr(client(), f"iter_user_{operation}")(**kwargs)
 
 
-def item(name, operation):
+def item(name, operation, rank=1):
     result = {"name": name}
     if operation in RANKINGS:
-        result.update(playcount="12", mbid="", **{"@attr": {"rank": "1"}})
+        result.update(playcount="12", mbid="", **{"@attr": {"rank": str(rank)}})
     if operation in ("top_tracks", "top_albums"):
         result["artist"] = {"name": "!!!", "mbid": "id"}
     if operation == "loved_tracks":
@@ -61,8 +61,8 @@ def payload(operation, items, *, page=1, pages=1, total=None):
 @pytest.mark.parametrize("operation", OPERATIONS)
 @responses.activate
 def test_pagination_preserves_names_order_and_raw(operation):
-    first = [item("Björk", operation), item("A", operation)]
-    last = item("Same spelling", operation)
+    first = [item("Björk", operation), item("A", operation, 2)]
+    last = item("Same spelling", operation, 3)
     responses.get(URL, json=payload(operation, first, pages=2, total=3))
     responses.get(URL, json=payload(operation, last, page=2, pages=2, total=3))
 
@@ -105,14 +105,14 @@ def test_limit_stops_without_requesting_remaining_pages(operation):
     responses.get(
         URL,
         json=payload(
-            operation, [item("A", operation), item("B", operation)], pages=3, total=6
+            operation, [item("A", operation), item("B", operation, 2)], pages=3, total=6
         ),
     )
     responses.get(
         URL,
         json=payload(
             operation,
-            [item("C", operation), item("D", operation)],
+            [item("C", operation, 3), item("D", operation, 4)],
             page=2,
             pages=3,
             total=6,
@@ -263,8 +263,13 @@ def test_malformed_response_is_not_an_empty_result(operation, failure):
 @responses.activate
 def test_preserves_duplicate_records_without_capping_page_size(operation):
     duplicate = item("A", operation)
+    duplicate.pop("@attr", None)
     responses.get(URL, json=payload(operation, [duplicate, duplicate]))
-    result = list(records(operation, page_size=500))
+    if operation in RANKINGS:
+        with pytest.warns(UserWarning, match="Ambiguous repeat"):
+            result = list(records(operation, page_size=500))
+    else:
+        result = list(records(operation, page_size=500))
     assert len(result) == 2
     assert result[0] == result[1]
     assert responses.calls[0].request.params["limit"] == "500"
@@ -469,7 +474,6 @@ def test_invalid_love(bad):
 @responses.activate
 def test_ranking_record(operation):
     row = item("Title", operation)
-    row["@attr"]["rank"] = "9"
     responses.get(URL, json=payload(operation, [row]))
     (record,) = records(operation, period="6month")
     assert responses.calls[0].request.params["period"] == "6month"
@@ -478,7 +482,7 @@ def test_ranking_record(operation):
         "artist_name": "!!!",
         FIELDS[operation][1] + "_name": "Title",
         "playcount": 12,
-        "rank": 9,
+        "rank": 1,
         "mbid": None,
         "artist_mbid": "id",
     }
@@ -500,3 +504,121 @@ def test_invalid_ranking_record(operation, bad):
     responses.get(URL, json=payload(operation, [{**item("Title", operation), **bad}]))
     with pytest.raises(HttpRequestError):
         list(records(operation))
+
+
+def ranking_pages(operation, *pages):
+    total = sum(len(rows) for rows in pages)
+    for number, rows in enumerate(pages, 1):
+        responses.get(
+            URL,
+            json=payload(operation, rows, page=number, pages=len(pages), total=total),
+        )
+
+
+@pytest.mark.parametrize("operation", RANKINGS)
+@responses.activate
+def test_nonadjacent_tied_repeat_with_consecutive_ranks(operation):
+    rows = [item(name, operation, i) for i, name in enumerate("ABCDEB", 1)]
+    rows[0]["playcount"] = "13"
+    rows[-1]["mbid"] = "present-on-one-page-only"
+    ranking_pages(operation, rows[:2], rows[2:4], rows[4:])
+    iterator = records(operation, page_size=2)
+    assert [next(iterator).raw for _ in range(4)] == rows[:4]
+    with pytest.raises(HttpRequestError, match="pages 1 and 3, rows 2 and 6"):
+        next(iterator)
+    assert len(responses.calls) == 3
+
+
+@pytest.mark.parametrize("operation", RANKINGS)
+@responses.activate
+def test_warn_preserves_order_and_summarizes_repeats(operation):
+    rows = [item(name, operation, i) for i, name in enumerate("ABBA", 1)]
+    ranking_pages(operation, rows[:2], rows[2:])
+    messages = []
+    result = list(
+        records(
+            operation, page_size=2, integrity_policy="warn", on_warning=messages.append
+        )
+    )
+    assert [row.raw for row in result] == rows
+    assert len(messages) == 1
+    assert "Repeated entry across pages" in messages[0]
+    assert "2 time" in messages[0]
+
+
+@pytest.mark.parametrize("operation", RANKINGS)
+@responses.activate
+def test_limit_checks_only_requested_ranking_rows(operation):
+    rows = [item(name, operation, i) for i, name in enumerate("ABCA", 1)]
+    ranking_pages(operation, rows[:2], rows[2:])
+    assert [r.raw for r in records(operation, page_size=2, limit=3)] == rows[:3]
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"@attr": {"rank": "1"}}, "Unexpected rank"),
+        ({"@attr": {"rank": "3"}}, "Unexpected rank"),
+        ({"playcount": "13"}, "Playcount increased"),
+    ],
+)
+@responses.activate
+def test_ranking_order_across_pages(change, message):
+    op = "top_artists"
+    rows = [item("A", op), {**item("B", op, 2), **change}]
+    for policy in ("strict", "warn"):
+        ranking_pages(op, rows[:1], rows[1:])
+        iterator = records(op, page_size=1, integrity_policy=policy)
+        if policy == "strict":
+            with pytest.raises(HttpRequestError, match=message):
+                list(iterator)
+        else:
+            with pytest.warns(UserWarning, match=message):
+                assert [r.raw for r in iterator] == rows
+
+
+@pytest.mark.parametrize("field", ["mbid", "url", "playcount"])
+@responses.activate
+def test_conflicting_repeat_only_warns(field):
+    op = "top_artists"
+    first, second = item("A", op), item("A", op, 2)
+    first[field], second[field] = "12", "11"
+    ranking_pages(op, [first], [second])
+    with pytest.warns(UserWarning, match="Ambiguous repeat"):
+        assert len(list(records(op, page_size=1))) == 2
+
+
+@pytest.mark.parametrize("operation", ["top_albums", "top_tracks"])
+@responses.activate
+def test_artist_is_part_of_ranking_identity(operation):
+    rows = [item("Title", operation, i) for i in range(1, 4)]
+    rows[1]["artist"]["name"] = "Other"
+    rows[2]["artist"]["mbid"] = "different"
+    ranking_pages(operation, *[[row] for row in rows])
+    with pytest.warns(UserWarning, match="rows 1 and 3"):
+        assert len(list(records(operation, page_size=1))) == 3
+
+
+@responses.activate
+def test_conflicting_id_does_not_mask_later_matching_pair():
+    op = "top_artists"
+    rows = [{**item("A", op, i), "mbid": mbid} for i, mbid in enumerate("abb", 1)]
+    ranking_pages(op, *[[row] for row in rows])
+    with pytest.raises(HttpRequestError, match="pages 2 and 3"):
+        list(records(op, page_size=1))
+
+
+@pytest.mark.parametrize("operation", RANKINGS)
+@responses.activate
+def test_warn_keeps_repeated_page_fatal(operation):
+    row = item("A", operation)
+    ranking_pages(operation, [row], [row])
+    with pytest.raises(HttpRequestError, match="Repeated page"):
+        list(records(operation, page_size=1, integrity_policy="warn"))
+
+
+@responses.activate
+def test_invalid_integrity_policy_before_requests():
+    with pytest.raises(ValueError, match="integrity_policy"):
+        list(records("top_artists", integrity_policy="ignore"))
+    assert not responses.calls

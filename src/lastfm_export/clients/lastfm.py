@@ -1,7 +1,7 @@
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, Optional, TypeVar
 
@@ -12,7 +12,12 @@ from lastfm_export.errors import (
     LastFMProRequiredError,
     LastFMRecentTracksAccessError,
 )
-from lastfm_export.integrity import WindowReport, WindowResult
+from lastfm_export.integrity import (
+    RankingIntegrity,
+    RankingPolicy,
+    WindowReport,
+    WindowResult,
+)
 from lastfm_export.models import (
     AlbumInput,
     ArtistInput,
@@ -333,11 +338,21 @@ class LastFMClient:
         period: str = "overall",
         page_size: int = 50,
         limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopArtist]:
-        """Yield a user's ranked artists; limit caps the total records returned."""
+        """Yield up to limit ranked artists. Exhaust the iterator before saving.
+
+        Strict mode raises HttpRequestError on inconsistent ranks, increasing
+        playcounts or matching entries across pages. "warn" retains those rows.
+        Ambiguous repeats always warn. The final summary goes to on_warning
+        or warnings.warn. Checks cover only the requested rows.
+        """
         _validate_top_period(period)
+        integrity = RankingIntegrity(integrity_policy)
         yield from self._iter_user_records(
             method="user.getTopArtists",
+            check_page=integrity.check_page,
             container="topartists",
             field="artist",
             page_size=page_size,
@@ -345,6 +360,7 @@ class LastFMClient:
             parse=_parse_user_artist,
             extra_params={"period": period},
         )
+        integrity.report(on_warning)
 
     def iter_user_top_tracks(
         self,
@@ -352,11 +368,21 @@ class LastFMClient:
         period: str = "overall",
         page_size: int = 50,
         limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopTrack]:
-        """Yield a user's ranked tracks; limit caps the total records returned."""
+        """Yield up to limit ranked tracks. Exhaust the iterator before saving.
+
+        Strict mode raises HttpRequestError on inconsistent ranks, increasing
+        playcounts or matching entries across pages. "warn" retains those rows.
+        Ambiguous repeats always warn. The final summary goes to on_warning
+        or warnings.warn. Checks cover only the requested rows.
+        """
         _validate_top_period(period)
+        integrity = RankingIntegrity(integrity_policy)
         yield from self._iter_user_records(
             method="user.getTopTracks",
+            check_page=integrity.check_page,
             container="toptracks",
             field="track",
             page_size=page_size,
@@ -364,6 +390,7 @@ class LastFMClient:
             parse=_parse_user_track,
             extra_params={"period": period},
         )
+        integrity.report(on_warning)
 
     def iter_user_top_albums(
         self,
@@ -371,11 +398,21 @@ class LastFMClient:
         period: str = "overall",
         page_size: int = 50,
         limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopAlbum]:
-        """Yield a user's ranked albums; limit caps the total records returned."""
+        """Yield up to limit ranked albums. Exhaust the iterator before saving.
+
+        Strict mode raises HttpRequestError on inconsistent ranks, increasing
+        playcounts or matching entries across pages. "warn" retains those rows.
+        Ambiguous repeats always warn. The final summary goes to on_warning
+        or warnings.warn. Checks cover only the requested rows.
+        """
         _validate_top_period(period)
+        integrity = RankingIntegrity(integrity_policy)
         yield from self._iter_user_records(
             method="user.getTopAlbums",
+            check_page=integrity.check_page,
             container="topalbums",
             field="album",
             page_size=page_size,
@@ -383,6 +420,7 @@ class LastFMClient:
             parse=_parse_user_album,
             extra_params={"period": period},
         )
+        integrity.report(on_warning)
 
     def iter_user_loved_tracks(
         self, *, page_size: int = 50, limit: int | None = None
@@ -434,6 +472,7 @@ class LastFMClient:
         limit: int | None,
         parse: Callable[[dict[str, Any]], _UserRecord],
         extra_params: dict[str, Any],
+        check_page: Callable[[Sequence[_UserRecord], int, int], None] | None = None,
     ) -> Iterator[_UserRecord]:
         if type(page_size) is not int or page_size < 1:
             raise ValueError("page_size must be a positive integer")
@@ -500,6 +539,9 @@ class LastFMClient:
                     raise ValueError("Repeated page")
                 if page >= pages and yielded + len(records) != total:
                     raise ValueError("Record count differs from the reported total")
+                if check_page is not None:
+                    requested = records if limit is None else records[: limit - yielded]
+                    check_page(requested, page, yielded)
             except (KeyError, TypeError, ValueError) as exc:
                 raise HttpRequestError(
                     "GET", self.base_url, message=f"Invalid {method} response: {exc}"
