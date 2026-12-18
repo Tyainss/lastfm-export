@@ -148,6 +148,7 @@ class HttpClient:
         before_request: Callable[[], None] | None = None,
         secrets: tuple[str, ...] = (),
         stop_on_long_retry_after: bool = False,
+        retry: bool = True,
     ) -> JsonResponse:
         return self._request_response(
             "GET",
@@ -158,6 +159,7 @@ class HttpClient:
             before_request=before_request,
             secrets=secrets,
             stop_on_long_retry_after=stop_on_long_retry_after,
+            retry=retry,
         )
 
     def _request_response(
@@ -172,6 +174,7 @@ class HttpClient:
         before_request: Callable[[], None] | None = None,
         secrets: tuple[str, ...] = (),
         stop_on_long_retry_after: bool = False,
+        retry: bool = True,
     ) -> JsonResponse:
         merged_headers = dict(self._base_headers)
         if headers:
@@ -281,7 +284,7 @@ class HttpClient:
                     )
                 if error is None:
                     return response
-            if not error.retryable or attempt == self._retry.max_attempts:
+            if not retry or not error.retryable or attempt == self._retry.max_attempts:
                 raise error from None
             time.sleep(delay)
         raise AssertionError("Retry budget must include at least one attempt")
