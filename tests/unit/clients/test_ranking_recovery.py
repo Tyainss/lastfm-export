@@ -179,7 +179,7 @@ def test_recovery_request_errors_stay_fatal_without_retries(policy):
     ],
 )
 @responses.activate
-def test_no_speculative_requests(names, start, limit):
+def test_skips_recovery_when_not_applicable(names, start, limit):
     rows = ranking(names, start)
     original(rows)
     messages = []
@@ -200,8 +200,8 @@ def test_other_integrity_issues_disable_recovery(problem):
         del rows[-1]["@attr"]
     elif problem == "multiple_sources":
         rows = ranking("ABGHEFGHIJKF", 2)
-    for i in [1, 2, 3]:
-        page(rows, i, 4, perPage=3 if problem == "per_page" else 4)
+    for number in range(1, 4):
+        page(rows, number, 4, perPage=3 if problem == "per_page" else 4)
     with pytest.warns(UserWarning, match="Repeated entry"):
         assert [r.raw for r in collect(integrity_policy="warn")] == rows
     assert len(responses.calls) == 3

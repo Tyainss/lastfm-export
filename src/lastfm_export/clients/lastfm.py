@@ -344,12 +344,11 @@ class LastFMClient:
         integrity_policy: RankingPolicy = "strict",
         on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopArtist]:
-        """Yield up to limit ranked artists. Exhaust the iterator before saving.
+        """Yield the user's top artists in Last.fm order, up to limit records.
 
-        Strict mode raises HttpRequestError on inconsistent ranks, increasing
-        playcounts or matching entries across pages. "warn" retains those rows.
-        Ambiguous repeats always warn. The final summary goes to on_warning
-        or warnings.warn. Checks cover only the requested rows.
+        Finish iterating before saving. Strict mode can raise HttpRequestError
+        on a later page. Use "warn" to keep inconsistent rows. For recovery,
+        use collect_user_ranking().
         """
         _validate_top_period(period)
         integrity = RankingIntegrity(integrity_policy)
@@ -371,12 +370,11 @@ class LastFMClient:
         integrity_policy: RankingPolicy = "strict",
         on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopTrack]:
-        """Yield up to limit ranked tracks. Exhaust the iterator before saving.
+        """Yield the user's top tracks in Last.fm order, up to limit records.
 
-        Strict mode raises HttpRequestError on inconsistent ranks, increasing
-        playcounts or matching entries across pages. "warn" retains those rows.
-        Ambiguous repeats always warn. The final summary goes to on_warning
-        or warnings.warn. Checks cover only the requested rows.
+        Finish iterating before saving. Strict mode can raise HttpRequestError
+        on a later page. Use "warn" to keep inconsistent rows. For recovery,
+        use collect_user_ranking().
         """
         _validate_top_period(period)
         integrity = RankingIntegrity(integrity_policy)
@@ -398,12 +396,11 @@ class LastFMClient:
         integrity_policy: RankingPolicy = "strict",
         on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopAlbum]:
-        """Yield up to limit ranked albums. Exhaust the iterator before saving.
+        """Yield the user's top albums in Last.fm order, up to limit records.
 
-        Strict mode raises HttpRequestError on inconsistent ranks, increasing
-        playcounts or matching entries across pages. "warn" retains those rows.
-        Ambiguous repeats always warn. The final summary goes to on_warning
-        or warnings.warn. Checks cover only the requested rows.
+        Finish iterating before saving. Strict mode can raise HttpRequestError
+        on a later page. Use "warn" to keep inconsistent rows. For recovery,
+        use collect_user_ranking().
         """
         _validate_top_period(period)
         integrity = RankingIntegrity(integrity_policy)
@@ -426,15 +423,15 @@ class LastFMClient:
         integrity_policy: RankingPolicy = "strict",
         on_warning: Callable[[str], None] | None = None,
     ) -> list[Ranked]:
-        """Buffer top_artists, top_tracks or top_albums in Last.fm order.
+        """Collect top_artists, top_tracks or top_albums in Last.fm order.
 
-        A complete ranking with a repeated tie across pages may be repaired
-        using up to two extra requests. Partial rankings and streaming iterators
-        never attempt repair. Unresolved violations raise HttpRequestError in
-        strict mode. With "warn", unresolved rankings retain the original rows.
-        Transport and malformed response errors remain fatal in both modes.
-        Repairs and warnings go to on_warning or warnings.warn. Even a ranking
-        that passes all checks may be incomplete.
+        Full rankings may use up to two extra requests to recover missing
+        entries when tied results span pages. Completeness is not guaranteed.
+
+        Strict mode raises HttpRequestError for inconsistent ranks, increasing
+        playcounts or unresolved repeats across pages. Use "warn" to keep the
+        original rows. Failed requests and malformed responses always raise.
+        Recovery notices and warnings go to on_warning or warnings.warn.
         """
         _validate_top_period(period)
         if kind not in _RANKINGS:
@@ -490,18 +487,17 @@ class LastFMClient:
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[_UserRecord]]:
         """Parse a primary or recovery page, keeping raw items for page checks."""
         username = self._require_username()
+        params = {
+            "method": method,
+            "user": username,
+            "api_key": self.api_key,
+            "format": "json",
+            "page": page,
+            "limit": size,
+            **extra_params,
+        }
         payload = self._get_user_payload(
-            dict(
-                method=method,
-                user=username,
-                api_key=self.api_key,
-                format="json",
-                page=page,
-                limit=size,
-                **extra_params,
-            ),
-            container=container,
-            retry=recovery_total is None,
+            params, container=container, retry=recovery_total is None
         )
         block = payload[container]
         try:
@@ -1252,24 +1248,24 @@ def _parse_user_album(item: dict[str, Any]) -> UserTopAlbum:
 
 
 _RANKINGS = {
-    "top_artists": dict(
-        method="user.getTopArtists",
-        container="topartists",
-        field="artist",
-        parse=_parse_user_artist,
-    ),
-    "top_tracks": dict(
-        method="user.getTopTracks",
-        container="toptracks",
-        field="track",
-        parse=_parse_user_track,
-    ),
-    "top_albums": dict(
-        method="user.getTopAlbums",
-        container="topalbums",
-        field="album",
-        parse=_parse_user_album,
-    ),
+    "top_artists": {
+        "method": "user.getTopArtists",
+        "container": "topartists",
+        "field": "artist",
+        "parse": _parse_user_artist,
+    },
+    "top_tracks": {
+        "method": "user.getTopTracks",
+        "container": "toptracks",
+        "field": "track",
+        "parse": _parse_user_track,
+    },
+    "top_albums": {
+        "method": "user.getTopAlbums",
+        "container": "topalbums",
+        "field": "album",
+        "parse": _parse_user_album,
+    },
 }
 
 

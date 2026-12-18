@@ -9,7 +9,7 @@ from lastfm_export.cli._common import (
     get_env_or_value,
     infer_format,
 )
-from lastfm_export.clients.lastfm import LastFMClient, Ranking, TOP_PERIODS
+from lastfm_export.clients.lastfm import TOP_PERIODS, LastFMClient, Ranking
 from lastfm_export.errors import ConfigError, HttpRequestError
 from lastfm_export.integrity import RankingPolicy
 from lastfm_export.models import LovedTrack, UserTopArtist, UserTopTrack, UserTopAlbum
@@ -24,6 +24,12 @@ Period = Annotated[
 RankingPageSize = Annotated[int, typer.Option(min=1, help="Results per request.")]
 RankingLimit = Annotated[
     int | None, typer.Option(min=1, help="Maximum results to export. Defaults to all.")
+]
+RankingIntegrityPolicy = Annotated[
+    RankingPolicy,
+    typer.Option(
+        help="Stop on ranking errors or use warn to save the results with a warning."
+    ),
 ]
 
 Output = Annotated[Path, typer.Option("--out", help="Output file path.")]
@@ -106,8 +112,7 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
         "export",
         help=(
             f"Save Last.fm's {kind.replace('_', ' ')}. Rankings can change between requests. "
-            "For a full ranking, up to two extra requests may resolve repeated entries "
-            "where a group with equal playcounts crosses a page boundary."
+            "Full exports may use up to two extra requests to recover missing entries."
         ),
     )
     def export_ranking(
@@ -121,16 +126,7 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
         period: Period = "overall",
         page_size: RankingPageSize = 500,
         limit: RankingLimit = None,
-        integrity_policy: Annotated[
-            RankingPolicy,
-            typer.Option(
-                help=(
-                    "Stop on inconsistent ranks, increasing playcounts or matching "
-                    "entries across pages. Use warn to keep the rows with a warning. "
-                    "Ambiguous repeats always warn. Only requested rows are checked."
-                )
-            ),
-        ] = "strict",
+        integrity_policy: RankingIntegrityPolicy = "strict",
     ) -> None:
         _export(
             out,

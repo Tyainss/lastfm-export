@@ -1,4 +1,4 @@
-"""Bounded recovery for a tie split across Last.fm ranking pages."""
+"""Recover missing entries when tied results span multiple Last.fm pages."""
 
 from collections.abc import Callable
 
@@ -6,30 +6,30 @@ from lastfm_export.integrity import Ranked, RankingIntegrity, ranking_identity
 
 
 def _plan(start: int, end: int, page_size: int) -> list[tuple[int, int]]:
-    """Cover [start, end) with aligned pages and overlap the unchanged suffix.
+    """Choose one or two pages covering [start, end) and at least one later row.
 
-    Offsets are zero-based. A request can start at an offset only if its
-    size divides that offset. A larger first page also maximizes the overlap
-    available to a second request.
+    A page can start at a zero-based offset only if its size divides that
+    offset. The largest such page leaves the most room for overlap.
     """
-    # Keep each probe within two original pages' worth of records.
-    cap = min(start, 2 * page_size)
-    first = next(size for size in range(cap, 0, -1) if start % size == 0)
-    if start + first > end:
-        return [(start, first)]
+    max_size = 2 * page_size
+    sizes = range(min(start, max_size), 0, -1)
+    first_size = next(size for size in sizes if start % size == 0)
+    first_end = start + first_size
+    if first_end > end:
+        return [(start, first_size)]
 
-    best = None
-    overlap = 0
-    # The second request only has to bridge the remaining gap, with at
-    # least one matching row on each side.
-    for size in range(end - (start + first) + 2, 2 * page_size + 1):
+    # The second page needs at least one matching row on each side of the gap.
+    second = None
+    best_overlap = 0
+    for size in range(end - first_end + 2, max_size + 1):
         offset = end // size * size
         if offset < start:
             continue
-        shared = min(start + first - offset, offset + size - end)
-        if shared > overlap:
-            best, overlap = (offset, size), shared
-    return [(start, first), best] if best else []
+        overlap = min(first_end - offset, offset + size - end)
+        if overlap > best_overlap:
+            second = (offset, size)
+            best_overlap = overlap
+    return [(start, first_size), second] if second else []
 
 
 def _matches(left: Ranked, right: Ranked) -> bool:
@@ -46,7 +46,7 @@ def recover_ranking(
     integrity: RankingIntegrity,
     fetch: Callable[[int, int], list[Ranked]],
 ) -> tuple[list[Ranked], RankingIntegrity] | None:
-    """Replace only the tied tail of one mixed page, or leave the original intact."""
+    """Replace tied rows at the end of one page if all checks pass."""
     if not integrity.can_recover or integrity.repeat_source is None:
         return None
     source, plays = integrity.repeat_source
@@ -78,8 +78,7 @@ def recover_ranking(
             else:
                 patch.append(row)
 
-    # A cleaner-looking ranking can still have dropped a previously seen
-    # entry. Only replace repeats whose original identity survives elsewhere.
+    # Every original entry must still appear with the same identifiers.
     original = rows[start:end]
     original_names = {ranking_identity(row)[0] for row in original}
     new_names = {ranking_identity(row)[0] for row in patch}

@@ -23,7 +23,7 @@ class _Occurrence:
 
 
 def ranking_identity(row: Ranked) -> tuple[tuple[str, ...], tuple[str | None, ...]]:
-    """Keep exact display names separate from optional corroborating identifiers."""
+    """Return exact names and any available MBIDs and URLs."""
     raw = row.raw or {}
     names = (row.artist_name,)
     ids = (row.mbid, raw.get("url"))
@@ -34,7 +34,7 @@ def ranking_identity(row: Ranked) -> tuple[tuple[str, ...], tuple[str | None, ..
 
 
 class RankingIntegrity:
-    """Check one ranking across pages without retaining full records or changing them."""
+    """Check ranking order and repeated entries across pages."""
 
     def __init__(self, policy: RankingPolicy, *, recover: bool = False) -> None:
         if policy not in ("strict", "warn"):
@@ -115,7 +115,7 @@ class RankingIntegrity:
             )
 
     def report(self, on_warning: Callable[[str], None] | None) -> None:
-        """Summarize once after collection, outside API response handling."""
+        """Report recovery and warnings once after collection."""
         if not self.counts and not self.recovery:
             return
         summary = ". ".join(

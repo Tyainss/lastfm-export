@@ -543,7 +543,7 @@ def test_warn_preserves_order_and_summarizes_repeats(operation):
     assert [row.raw for row in result] == rows
     assert len(messages) == 1
     assert "Repeated entry across pages" in messages[0]
-    assert "2 time" in messages[0]
+    assert "2 times" in messages[0]
 
 
 @pytest.mark.parametrize("operation", RANKINGS)
@@ -562,19 +562,19 @@ def test_limit_checks_only_requested_ranking_rows(operation):
         ({"playcount": "13"}, "Playcount increased"),
     ],
 )
+@pytest.mark.parametrize("policy", ["strict", "warn"])
 @responses.activate
-def test_ranking_order_across_pages(change, message):
-    op = "top_artists"
-    rows = [item("A", op), {**item("B", op, 2), **change}]
-    for policy in ("strict", "warn"):
-        ranking_pages(op, rows[:1], rows[1:])
-        iterator = records(op, page_size=1, integrity_policy=policy)
-        if policy == "strict":
-            with pytest.raises(HttpRequestError, match=message):
-                list(iterator)
-        else:
-            with pytest.warns(UserWarning, match=message):
-                assert [r.raw for r in iterator] == rows
+def test_ranking_order_across_pages(change, message, policy):
+    operation = "top_artists"
+    rows = [item("A", operation), {**item("B", operation, 2), **change}]
+    ranking_pages(operation, rows[:1], rows[1:])
+    iterator = records(operation, page_size=1, integrity_policy=policy)
+    if policy == "strict":
+        with pytest.raises(HttpRequestError, match=message):
+            list(iterator)
+    else:
+        with pytest.warns(UserWarning, match=message):
+            assert [row.raw for row in iterator] == rows
 
 
 @pytest.mark.parametrize("field", ["mbid", "url", "playcount"])
