@@ -11,6 +11,7 @@ from lastfm_export.cli._common import (
 )
 from lastfm_export.clients.lastfm import LastFMClient, TOP_PERIODS
 from lastfm_export.errors import ConfigError, HttpRequestError
+from lastfm_export.integrity import RankingPolicy
 from lastfm_export.models import LovedTrack, UserTopArtist, UserTopTrack, UserTopAlbum
 
 loved_tracks_app = typer.Typer(no_args_is_help=True)
@@ -117,6 +118,16 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
         period: Period = "overall",
         page_size: RankingPageSize = 500,
         limit: RankingLimit = None,
+        integrity_policy: Annotated[
+            RankingPolicy,
+            typer.Option(
+                help=(
+                    "Stop on inconsistent ranks, increasing playcounts or matching "
+                    "entries across pages. Use warn to keep the rows with a warning. "
+                    "Ambiguous repeats always warn. Only requested rows are checked."
+                )
+            ),
+        ] = "strict",
     ) -> None:
         _export(
             out,
@@ -130,6 +141,7 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
             period=period,
             page_size=page_size,
             limit=limit,
+            integrity_policy=integrity_policy,
         )
 
     return app
@@ -153,6 +165,7 @@ def _export(
     period: str = "overall",
     page_size: int = 50,
     limit: int | None = None,
+    integrity_policy: RankingPolicy = "strict",
 ) -> None:
     try:
         fmt = infer_format(out, format)
@@ -184,7 +197,15 @@ def _export(
                     "top_tracks": (UserTopTrack, client.iter_user_top_tracks),
                     "top_albums": (UserTopAlbum, client.iter_user_top_albums),
                 }[kind]
-                rows = collect(period=period, page_size=page_size, limit=limit)
+                rows = collect(
+                    period=period,
+                    page_size=page_size,
+                    limit=limit,
+                    integrity_policy=integrity_policy,
+                    on_warning=lambda message: typer.echo(
+                        f"Warning: {message}", err=True
+                    ),
+                )
             records = [
                 {**context, **row.to_record(include_raw=include_raw)} for row in rows
             ]

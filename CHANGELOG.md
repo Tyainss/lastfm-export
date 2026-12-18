@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Top artist, track and album exports now stop on inconsistent ranks, increasing playcounts or matching entries repeated across pages. Use `--integrity-policy warn` or `integrity_policy="warn"` in Python to keep all requested rows with a warning. Ambiguous repeats always warn. These checks cannot guarantee a complete ranking.
 
 ## [0.7.0] - 2026-12-14
 

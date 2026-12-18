@@ -160,3 +160,54 @@ def test_ranking_invalid_period_and_failed_page_preserve_snapshot(tmp_path):
     assert len(responses.calls) == 2
     assert responses.calls[0].request.params["limit"] == "1"
     assert out.read_text() == "old"
+
+
+@pytest.mark.parametrize("kind", ["artist", "track", "album"])
+@responses.activate
+def test_ranking_integrity_protects_snapshot_and_warn_retains_rows(tmp_path, kind):
+    out = tmp_path / "snapshot.json"
+    out.write_text("original")
+    command = f"top-{kind}s"
+    args = ["--overwrite", "--include-raw", "--page-size", "2"]
+    rows = [
+        {**TRACK, "name": name, "playcount": "1", "@attr": {"rank": str(rank)}}
+        for rank, name in enumerate("ABCA", 1)
+    ]
+    for policy in ([], ["--integrity-policy", "warn"]):
+        for page in (1, 2):
+            responses.get(
+                URL,
+                json={
+                    f"top{kind}s": {
+                        kind: rows[2 * (page - 1) : 2 * page],
+                        "@attr": {"page": str(page), "total": "4", "totalPages": "2"},
+                    }
+                },
+            )
+        result = run(command, out, *args, *policy)
+        assert "pages 1 and 2, rows 1 and 4" in result.stderr
+        if not policy:
+            assert result.exit_code == 1
+            assert "Saved" not in result.output
+            assert out.read_text() == "original"
+        else:
+            assert result.exit_code == 0
+            assert "Warning" in result.stderr
+            assert [r["raw"] for r in read_json_records(out)] == rows
+
+
+@responses.activate
+def test_ranking_warn_still_rejects_incomplete_response(tmp_path):
+    out = tmp_path / "snapshot.json"
+    responses.get(
+        URL,
+        json={
+            "topartists": {
+                "artist": [{"name": "A", "playcount": "1"}],
+                "@attr": {"total": "2", "totalPages": "1"},
+            }
+        },
+    )
+    result = run("top-artists", out, "--integrity-policy", "warn")
+    assert result.exit_code == 1
+    assert not out.exists()
