@@ -9,14 +9,14 @@ from lastfm_export.cli._common import (
     get_env_or_value,
     infer_format,
 )
-from lastfm_export.clients.lastfm import LastFMClient, TOP_PERIODS
+from lastfm_export.clients.lastfm import TOP_PERIODS, LastFMClient, Ranking
 from lastfm_export.errors import ConfigError, HttpRequestError
+from lastfm_export.integrity import RankingPolicy
 from lastfm_export.models import LovedTrack, UserTopArtist, UserTopTrack, UserTopAlbum
 
 loved_tracks_app = typer.Typer(no_args_is_help=True)
 profile_app = typer.Typer(no_args_is_help=True)
 
-Ranking = Literal["top_artists", "top_tracks", "top_albums"]
 Period = Annotated[
     str,
     typer.Option(help="Last.fm ranking period. Choose from " + ", ".join(TOP_PERIODS)),
@@ -24,6 +24,12 @@ Period = Annotated[
 RankingPageSize = Annotated[int, typer.Option(min=1, help="Results per request.")]
 RankingLimit = Annotated[
     int | None, typer.Option(min=1, help="Maximum results to export. Defaults to all.")
+]
+RankingIntegrityPolicy = Annotated[
+    RankingPolicy,
+    typer.Option(
+        help="Stop on ranking errors or use warn to save the results with a warning."
+    ),
 ]
 
 Output = Annotated[Path, typer.Option("--out", help="Output file path.")]
@@ -104,7 +110,10 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
 
     @app.command(
         "export",
-        help=f"Save Last.fm's {kind.replace('_', ' ')}. Rankings can change between requests.",
+        help=(
+            f"Save Last.fm's {kind.replace('_', ' ')}. Rankings can change between requests. "
+            "Full exports may use up to two extra requests to recover missing entries."
+        ),
     )
     def export_ranking(
         out: Output,
@@ -117,6 +126,7 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
         period: Period = "overall",
         page_size: RankingPageSize = 500,
         limit: RankingLimit = None,
+        integrity_policy: RankingIntegrityPolicy = "strict",
     ) -> None:
         _export(
             out,
@@ -130,6 +140,7 @@ def _ranking_app(kind: Ranking) -> typer.Typer:
             period=period,
             page_size=page_size,
             limit=limit,
+            integrity_policy=integrity_policy,
         )
 
     return app
@@ -153,6 +164,7 @@ def _export(
     period: str = "overall",
     page_size: int = 50,
     limit: int | None = None,
+    integrity_policy: RankingPolicy = "strict",
 ) -> None:
     try:
         fmt = infer_format(out, format)
@@ -179,12 +191,21 @@ def _export(
                         f"Invalid --period. Choose from {', '.join(TOP_PERIODS)}"
                     )
                 context = {"period": period}
-                model, collect = {
-                    "top_artists": (UserTopArtist, client.iter_user_top_artists),
-                    "top_tracks": (UserTopTrack, client.iter_user_top_tracks),
-                    "top_albums": (UserTopAlbum, client.iter_user_top_albums),
+                model = {
+                    "top_artists": UserTopArtist,
+                    "top_tracks": UserTopTrack,
+                    "top_albums": UserTopAlbum,
                 }[kind]
-                rows = collect(period=period, page_size=page_size, limit=limit)
+                rows = client.collect_user_ranking(
+                    kind,
+                    period=period,
+                    page_size=page_size,
+                    limit=limit,
+                    integrity_policy=integrity_policy,
+                    on_warning=lambda message: typer.echo(
+                        f"Warning: {message}", err=True
+                    ),
+                )
             records = [
                 {**context, **row.to_record(include_raw=include_raw)} for row in rows
             ]

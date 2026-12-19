@@ -1,9 +1,9 @@
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, Optional, TypeVar
+from typing import Any, Dict, Iterator, Literal, Optional, TypeVar
 
 from lastfm_export.clients.http import HttpClient, JsonResponse, validate_base_url
 from lastfm_export.errors import (
@@ -12,7 +12,13 @@ from lastfm_export.errors import (
     LastFMProRequiredError,
     LastFMRecentTracksAccessError,
 )
-from lastfm_export.integrity import WindowReport, WindowResult
+from lastfm_export.integrity import (
+    Ranked,
+    RankingIntegrity,
+    RankingPolicy,
+    WindowReport,
+    WindowResult,
+)
 from lastfm_export.models import (
     AlbumInput,
     ArtistInput,
@@ -27,7 +33,9 @@ from lastfm_export.models import (
     UserTopArtist,
     UserTopTrack,
 )
+from lastfm_export.ranking_recovery import recover_ranking
 
+Ranking = Literal["top_artists", "top_albums", "top_tracks"]
 TOP_PERIODS = ("overall", "7day", "1month", "3month", "6month", "12month")
 
 
@@ -333,18 +341,25 @@ class LastFMClient:
         period: str = "overall",
         page_size: int = 50,
         limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopArtist]:
-        """Yield a user's ranked artists; limit caps the total records returned."""
+        """Yield the user's top artists in Last.fm order, up to limit records.
+
+        Finish iterating before saving. Strict mode can raise HttpRequestError
+        on a later page. Use "warn" to keep inconsistent rows. For recovery,
+        use collect_user_ranking().
+        """
         _validate_top_period(period)
+        integrity = RankingIntegrity(integrity_policy)
         yield from self._iter_user_records(
-            method="user.getTopArtists",
-            container="topartists",
-            field="artist",
+            **_RANKINGS["top_artists"],
+            check_page=integrity.check_page,
             page_size=page_size,
             limit=limit,
-            parse=_parse_user_artist,
             extra_params={"period": period},
         )
+        integrity.report(on_warning)
 
     def iter_user_top_tracks(
         self,
@@ -352,18 +367,25 @@ class LastFMClient:
         period: str = "overall",
         page_size: int = 50,
         limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopTrack]:
-        """Yield a user's ranked tracks; limit caps the total records returned."""
+        """Yield the user's top tracks in Last.fm order, up to limit records.
+
+        Finish iterating before saving. Strict mode can raise HttpRequestError
+        on a later page. Use "warn" to keep inconsistent rows. For recovery,
+        use collect_user_ranking().
+        """
         _validate_top_period(period)
+        integrity = RankingIntegrity(integrity_policy)
         yield from self._iter_user_records(
-            method="user.getTopTracks",
-            container="toptracks",
-            field="track",
+            **_RANKINGS["top_tracks"],
+            check_page=integrity.check_page,
             page_size=page_size,
             limit=limit,
-            parse=_parse_user_track,
             extra_params={"period": period},
         )
+        integrity.report(on_warning)
 
     def iter_user_top_albums(
         self,
@@ -371,18 +393,147 @@ class LastFMClient:
         period: str = "overall",
         page_size: int = 50,
         limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
     ) -> Iterator[UserTopAlbum]:
-        """Yield a user's ranked albums; limit caps the total records returned."""
+        """Yield the user's top albums in Last.fm order, up to limit records.
+
+        Finish iterating before saving. Strict mode can raise HttpRequestError
+        on a later page. Use "warn" to keep inconsistent rows. For recovery,
+        use collect_user_ranking().
+        """
         _validate_top_period(period)
+        integrity = RankingIntegrity(integrity_policy)
         yield from self._iter_user_records(
-            method="user.getTopAlbums",
-            container="topalbums",
-            field="album",
+            **_RANKINGS["top_albums"],
+            check_page=integrity.check_page,
             page_size=page_size,
             limit=limit,
-            parse=_parse_user_album,
             extra_params={"period": period},
         )
+        integrity.report(on_warning)
+
+    def collect_user_ranking(
+        self,
+        kind: Ranking,
+        *,
+        period: str = "overall",
+        page_size: int = 50,
+        limit: int | None = None,
+        integrity_policy: RankingPolicy = "strict",
+        on_warning: Callable[[str], None] | None = None,
+    ) -> list[Ranked]:
+        """Collect top_artists, top_tracks or top_albums in Last.fm order.
+
+        Full rankings may use up to two extra requests to recover missing
+        entries when tied results span pages. Completeness is not guaranteed.
+
+        Strict mode raises HttpRequestError for inconsistent ranks, increasing
+        playcounts or unresolved repeats across pages. Use "warn" to keep the
+        original rows. Failed requests and malformed responses always raise.
+        Recovery notices and warnings go to on_warning or warnings.warn.
+        """
+        _validate_top_period(period)
+        if kind not in _RANKINGS:
+            raise ValueError("Expected top_artists, top_tracks or top_albums")
+        endpoint = _RANKINGS[kind]
+        integrity = RankingIntegrity(integrity_policy, recover=True)
+        rows = list(
+            self._iter_user_records(
+                **endpoint,
+                page_size=page_size,
+                limit=limit,
+                check_page=integrity.check_page,
+                extra_params={"period": period},
+            )
+        )
+
+        def fetch(page: int, size: int) -> list[Ranked]:
+            _, _, records = self._fetch_user_page(
+                **endpoint,
+                extra_params={"period": period},
+                page=page,
+                size=size,
+                recovery_total=len(rows),
+            )
+            return records
+
+        replacement = recover_ranking(rows, page_size, integrity, fetch)
+        if replacement is not None:
+            rows, integrity = replacement
+        if integrity.repeat_error and integrity_policy == "strict":
+            detail = integrity.repeat_error
+            if integrity.recovery:
+                detail += " Could not verify replacement rows."
+            raise HttpRequestError(
+                "GET",
+                self.base_url,
+                message=f"Invalid {endpoint['method']} response: {detail}",
+            )
+        integrity.report(on_warning)
+        return rows
+
+    def _fetch_user_page(
+        self,
+        *,
+        method: str,
+        container: str,
+        field: str,
+        parse: Callable[[dict[str, Any]], _UserRecord],
+        extra_params: dict[str, Any],
+        page: int,
+        size: int,
+        recovery_total: int | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[_UserRecord]]:
+        """Parse a primary or recovery page, keeping raw items for page checks."""
+        username = self._require_username()
+        params = {
+            "method": method,
+            "user": username,
+            "api_key": self.api_key,
+            "format": "json",
+            "page": page,
+            "limit": size,
+            **extra_params,
+        }
+        payload = self._get_user_payload(
+            params, container=container, retry=recovery_total is None
+        )
+        block = payload[container]
+        try:
+            attrs = block["@attr"]
+            if not isinstance(attrs, dict):
+                raise ValueError("Invalid pagination metadata")
+            if "user" in attrs and (
+                not isinstance(attrs["user"], str)
+                or attrs["user"].casefold() != username.casefold()
+            ):
+                raise ValueError("Response belongs to another user")
+            items = block[field]
+            if isinstance(items, dict):
+                items = [items]
+            if not isinstance(items, list):
+                raise ValueError("Invalid record list")
+            records = [parse(item) for item in items]
+            if recovery_total is not None:
+                if not records:
+                    raise ValueError("Missing recovery records")
+                if (
+                    _user_count(attrs["page"]) != page
+                    or _user_count(attrs["perPage"]) != size
+                    or _user_count(attrs["total"]) != recovery_total
+                    or _user_count(attrs["totalPages"])
+                    != (recovery_total + size - 1) // size
+                ):
+                    # The new page cannot be aligned with the original snapshot.
+                    return attrs, items, []
+            return attrs, items, records
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HttpRequestError(
+                "GET",
+                self.base_url,
+                message=f"Invalid {method} response: {exc}",
+            ) from None
 
     def iter_user_loved_tracks(
         self, *, page_size: int = 50, limit: int | None = None
@@ -434,35 +585,29 @@ class LastFMClient:
         limit: int | None,
         parse: Callable[[dict[str, Any]], _UserRecord],
         extra_params: dict[str, Any],
+        check_page: Callable[[Sequence[_UserRecord], int, int, bool], None]
+        | None = None,
     ) -> Iterator[_UserRecord]:
         if type(page_size) is not int or page_size < 1:
             raise ValueError("page_size must be a positive integer")
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("limit must be a positive integer or None")
-        username = self._require_username()
         request_size = min(page_size, limit) if limit is not None else page_size
         page = 1
         yielded = 0
         expected_totals = None
         seen_pages: set[str] = set()
         while True:
-            payload = self._get_user_payload(
-                {
-                    "method": method,
-                    "user": username,
-                    "api_key": self.api_key,
-                    "format": "json",
-                    "page": page,
-                    "limit": request_size,
-                    **extra_params,
-                },
+            attrs, items, records = self._fetch_user_page(
+                method=method,
                 container=container,
+                field=field,
+                parse=parse,
+                page=page,
+                size=request_size,
+                extra_params=extra_params,
             )
-            block = payload[container]
             try:
-                attrs = block["@attr"]
-                if not isinstance(attrs, dict):
-                    raise ValueError("Invalid pagination metadata")
                 pages = _user_count(attrs["totalPages"])
                 total = _user_count(attrs["total"])
                 if (total > 0 and pages == 0) or (total == 0 and pages > 1):
@@ -472,21 +617,10 @@ class LastFMClient:
                     and _user_count(attrs["page"], positive=True) != page
                 ):
                     raise ValueError("Unexpected page number")
-                if "user" in attrs and (
-                    not isinstance(attrs["user"], str)
-                    or attrs["user"].casefold() != username.casefold()
-                ):
-                    raise ValueError("Response belongs to another user")
                 totals = (pages, total)
                 if expected_totals is not None and totals != expected_totals:
                     raise ValueError("Pagination totals changed")
                 expected_totals = totals
-                items = block[field]
-                if isinstance(items, dict):
-                    items = [items]
-                if not isinstance(items, list):
-                    raise ValueError("Invalid record list")
-                records = [parse(item) for item in items]
                 if not records and (total != 0 or page < pages):
                     raise ValueError("Empty page before the reported end")
                 if records and (total == 0 or yielded + len(records) > total):
@@ -500,6 +634,16 @@ class LastFMClient:
                     raise ValueError("Repeated page")
                 if page >= pages and yielded + len(records) != total:
                     raise ValueError("Record count differs from the reported total")
+                if check_page is not None:
+                    requested = records if limit is None else records[: limit - yielded]
+                    aligned = (
+                        (limit is None or limit >= total)
+                        and yielded == (page - 1) * request_size
+                        and len(records) == min(request_size, total - yielded)
+                        and str(attrs.get("perPage", request_size)) == str(request_size)
+                        and pages == (total + request_size - 1) // request_size
+                    )
+                    check_page(requested, page, yielded, aligned)
             except (KeyError, TypeError, ValueError) as exc:
                 raise HttpRequestError(
                     "GET", self.base_url, message=f"Invalid {method} response: {exc}"
@@ -524,7 +668,7 @@ class LastFMClient:
         return self._get_user_payload(params, container="user")
 
     def _get_user_payload(
-        self, params: Dict[str, Any], *, container: str
+        self, params: Dict[str, Any], *, container: str, retry: bool = True
     ) -> Dict[str, Any]:
         validate_base_url(self.base_url)
         if not self.api_key or not self.api_key.strip():
@@ -534,6 +678,7 @@ class LastFMClient:
             params=params,
             response_error=_lastfm_api_error,
             secrets=(self.api_key,),
+            **({} if retry else {"retry": False}),
         )
         payload = response.payload
         if not isinstance(payload, dict) or not isinstance(
@@ -1100,6 +1245,28 @@ def _parse_user_album(item: dict[str, Any]) -> UserTopAlbum:
         artist_mbid=_optional_text(artist.get("mbid")),
         raw=item,
     )
+
+
+_RANKINGS = {
+    "top_artists": {
+        "method": "user.getTopArtists",
+        "container": "topartists",
+        "field": "artist",
+        "parse": _parse_user_artist,
+    },
+    "top_tracks": {
+        "method": "user.getTopTracks",
+        "container": "toptracks",
+        "field": "track",
+        "parse": _parse_user_track,
+    },
+    "top_albums": {
+        "method": "user.getTopAlbums",
+        "container": "topalbums",
+        "field": "album",
+        "parse": _parse_user_album,
+    },
+}
 
 
 def _page_overlap(

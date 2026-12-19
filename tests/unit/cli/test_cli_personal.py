@@ -160,3 +160,102 @@ def test_ranking_invalid_period_and_failed_page_preserve_snapshot(tmp_path):
     assert len(responses.calls) == 2
     assert responses.calls[0].request.params["limit"] == "1"
     assert out.read_text() == "old"
+
+
+@pytest.mark.parametrize("kind", ["artist", "track", "album"])
+@pytest.mark.parametrize("policy", ["strict", "warn"])
+@responses.activate
+def test_ranking_integrity_policy(tmp_path, kind, policy):
+    out = tmp_path / "snapshot.json"
+    out.write_text("original")
+    command = f"top-{kind}s"
+    args = ["--overwrite", "--include-raw", "--page-size", "2"]
+    rows = [
+        {**TRACK, "name": name, "playcount": "1", "@attr": {"rank": str(rank)}}
+        for rank, name in enumerate("ABCA", 1)
+    ]
+    for page in (1, 2):
+        responses.get(
+            URL,
+            json={
+                f"top{kind}s": {
+                    kind: rows[2 * (page - 1) : 2 * page],
+                    "@attr": {"page": str(page), "total": "4", "totalPages": "2"},
+                }
+            },
+        )
+    if policy == "warn":
+        args.extend(["--integrity-policy", "warn"])
+    result = run(command, out, *args)
+    assert "pages 1 and 2, rows 1 and 4" in result.stderr
+    if policy == "strict":
+        assert result.exit_code == 1
+        assert "Saved" not in result.output
+        assert out.read_text() == "original"
+    else:
+        assert result.exit_code == 0
+        assert "Warning" in result.stderr
+        assert [row["raw"] for row in read_json_records(out)] == rows
+
+
+@responses.activate
+def test_ranking_warn_still_rejects_incomplete_response(tmp_path):
+    out = tmp_path / "snapshot.json"
+    responses.get(
+        URL,
+        json={
+            "topartists": {
+                "artist": [{"name": "A", "playcount": "1"}],
+                "@attr": {"total": "2", "totalPages": "1"},
+            }
+        },
+    )
+    result = run("top-artists", out, "--integrity-policy", "warn")
+    assert result.exit_code == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+@responses.activate
+def test_ranking_snapshot_only_publishes_validated_recovery(tmp_path, valid):
+    out = tmp_path / "artists.json"
+    out.write_text("original")
+    for page, size, names in [
+        (1, 4, "ABCD"),
+        (2, 4, "EFKL"),
+        (3, 4, "IJKL"),
+        (2, 6, "GHIJKL" if valid else "GHXJKL"),
+    ]:
+        rows = [
+            {
+                "name": name,
+                "playcount": "2" if rank <= 6 else "1",
+                "@attr": {"rank": str(rank)},
+            }
+            for rank, name in enumerate(names, (page - 1) * size + 1)
+        ]
+        responses.get(
+            URL,
+            json={
+                "topartists": {
+                    "artist": rows,
+                    "@attr": {
+                        "page": page,
+                        "perPage": size,
+                        "total": 12,
+                        "totalPages": 12 // size,
+                    },
+                }
+            },
+        )
+    result = run("top-artists", out, "--page-size", "4", "--overwrite", "--include-raw")
+    assert len(responses.calls) == 4
+    if valid:
+        assert result.exit_code == 0
+        assert "Replaced ranks 7 to 8" in result.stderr
+        assert [r["raw"]["name"] for r in read_json_records(out)] == list(
+            "ABCDEFGHIJKL"
+        )
+    else:
+        assert result.exit_code == 1
+        assert out.read_text() == "original"
