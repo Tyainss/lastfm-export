@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lastfm-export"
-version = "0.7.0"
+version = "0.7.1"
 description = "Python package and CLI for exporting Last.fm listening history, statistics and music metadata."
 readme = "README.md"
 requires-python = ">=3.10"

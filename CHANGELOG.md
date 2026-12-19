@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.7.1] - 2026-12-19
+
 ### Fixed
 
 - Detect repeated entries in top artist, track and album exports and recover missing ones when possible.
